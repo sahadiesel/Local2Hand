@@ -1,0 +1,40 @@
+{
+  "expo": {
+    "name": "Local2Hand",
+    "slug": "local2hand",
+    "scheme": "local2hand",
+    "version": "0.2.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "android": {
+      "package": "com.local2hand.app",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "CAMERA",
+        "READ_MEDIA_IMAGES"
+      ]
+    },
+    "plugins": [
+      "expo-location",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Local2Hand ใช้รูปสินค้าจากคลังภาพ",
+          "cameraPermission": "Local2Hand ใช้กล้องเพื่อถ่ายรูปสินค้า"
+        }
+      ],
+      "expo-status-bar",
+      "expo-font",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Local2Hand ใช้คลังภาพเพื่อแนบสลิปและบันทึกรูป QR",
+          "savePhotosPermission": "Local2Hand บันทึกรูป QR รับเงินลงคลังภาพ",
+          "isAccessMediaLocationEnabled": false,
+          "granularPermissions": ["photo"]
+        }
+      ]
+    ]
+  }
+}

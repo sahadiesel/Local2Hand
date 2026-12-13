@@ -1,0 +1,14 @@
+---
+description: Local2Hand source of truth — architecture, one phase at a time, region, and secrets
+alwaysApply: true
+---
+
+# Local2Hand
+
+- Follow `ARCHITECTURE.md` for business rules, the Firestore paths (including `app_config/business_rules`), privacy, and phase scope. Change the document before changing a formula or a collection name.
+- Build a single phase at a time. Do not add screens, callables, or collections that `ARCHITECTURE.md` assigns to a later phase.
+- Use region `asia-southeast1` for Firestore, Cloud Functions v2, and Cloud Storage. Firebase project id is `local2hand-131269`.
+- Do not hardcode API keys, slip tokens, Maps keys, or service-account JSON. Read them from environment variables or Firebase secrets. Commit `.env.example` only.
+- Collection names are `products` and `delivery_trips`. Q&A is `products/{productId}/questions/{questionId}`. Do not reintroduce `listings` or `trips`.
+- Phone, exact address, and bank account stay in `users/{uid}/private/profile`. Clients cannot write `orders`, `used_slips`, `ledger_entries`, `delivery_trips`, `payout_batches`, or product questions.
+- Do not add a GitHub remote or push unless the owner asks.

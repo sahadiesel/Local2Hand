@@ -1,0 +1,17 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  margin: 0;
+  background: #f3f6f4;
+  color: #1a2e24;
+  font-family: "Segoe UI", "Noto Sans Thai", sans-serif;
+}
+
+.leaflet-container {
+  height: 100%;
+  width: 100%;
+  border-radius: 16px;
+  z-index: 0;
+}

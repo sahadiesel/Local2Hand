@@ -1,0 +1,18 @@
+{
+  "name": "local2hand",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*",
+    "functions"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @local2hand/admin",
+    "test": "npm run build -w @local2hand/shared && npm run test -w @local2hand/shared && npm run test -w @local2hand/functions",
+    "build": "npm run build -w @local2hand/shared && npm run build -w @local2hand/functions",
+    "typecheck": "npm run build -w @local2hand/shared && npm run typecheck -w @local2hand/functions && npm run typecheck -w @local2hand/mobile && npm run typecheck -w @local2hand/admin"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

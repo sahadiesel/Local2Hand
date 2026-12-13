@@ -1,0 +1,242 @@
+rules_version = '2';
+// Client SDK cannot bypass these rules. Cloud Functions use the Admin SDK.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasRole(role) {
+      return signedIn()
+        && exists(userPath())
+        && role in get(userPath()).data.get('roles', []);
+    }
+
+    // Super admin: custom claim, or this email even when email_verified is false.
+    function isSuperAdmin() {
+      return signedIn() && (
+        request.auth.token.admin == true
+        || request.auth.token.email == 'sahadiesel@gmail.com'
+      );
+    }
+
+    function isAdmin() {
+      return isSuperAdmin() || hasRole('admin');
+    }
+
+    // Staff can moderate people and products. Pricing stays with admin.
+    function isOperator() {
+      return isAdmin() || hasRole('staff');
+    }
+
+    function isDriver() {
+      return signedIn() && (request.auth.token.driver == true || hasRole('driver'));
+    }
+
+    // activeDriverIds is written only by Cloud Functions for an active trip.
+    function isAssignedDriver() {
+      return isDriver()
+        && request.auth.uid in resource.data.get('activeDriverIds', []);
+    }
+
+    function knownRoles(roles) {
+      return roles is list
+        && roles.size() > 0
+        && roles.size() <= 5
+        && roles.hasOnly(['buyer', 'seller', 'driver', 'staff', 'admin']);
+    }
+
+    function selfServiceRoles(roles) {
+      return roles is list && roles.size() > 0 && roles.hasOnly(['buyer', 'seller']);
+    }
+
+    function keptPrivileged(role) {
+      return (!resource.data.roles.hasAny([role]) || request.resource.data.roles.hasAny([role]))
+        && (!request.resource.data.roles.hasAny([role]) || resource.data.roles.hasAny([role]));
+    }
+
+    function ownerRolesOk() {
+      return knownRoles(request.resource.data.roles)
+        && keptPrivileged('admin')
+        && keptPrivileged('staff')
+        && keptPrivileged('driver');
+    }
+
+    function ownerVerificationOk() {
+      return request.resource.data.get('verificationStatus', null) == resource.data.get('verificationStatus', null)
+        || request.resource.data.verificationStatus == 'PENDING';
+    }
+
+    function ownerCreateVerification() {
+      return !request.resource.data.keys().hasAny(['verificationStatus'])
+        || request.resource.data.verificationStatus == null
+        || request.resource.data.verificationStatus == 'PENDING';
+    }
+
+    function productIsPublic(data) {
+      return !data.keys().hasAny([
+        'phone', 'exactAddress', 'location', 'lat', 'lng', 'bankAccount', 'fullName', 'activeDriverIds'
+      ]);
+    }
+
+    match /app_config/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && docId == 'business_rules';
+      allow delete: if false;
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if isOperator()
+        || (isOwner(uid) && selfServiceRoles(request.resource.data.roles) && ownerCreateVerification());
+      allow update: if isOperator()
+        || (isOwner(uid) && ownerRolesOk() && ownerVerificationOk());
+      allow delete: if isAdmin();
+
+      // STRICT: buyers and sellers cannot read another person's private profile.
+      match /private/profile {
+        allow read: if isOwner(uid) || isOperator() || isAssignedDriver();
+        allow create: if isOperator()
+          || (isOwner(uid) && request.resource.data.get('activeDriverIds', []).size() == 0);
+        allow update: if isOperator()
+          || (isOwner(uid)
+            && request.resource.data.get('activeDriverIds', [])
+              == resource.data.get('activeDriverIds', []));
+        allow delete: if isAdmin();
+      }
+    }
+
+    function reservationUntouched() {
+      return request.resource.data.get('reservedOrderId', null) == resource.data.get('reservedOrderId', null)
+        && request.resource.data.get('reservedUntil', null) == resource.data.get('reservedUntil', null);
+    }
+
+    function clientLockFieldsClear() {
+      return request.resource.data.get('reservedOrderId', null) == null
+        && request.resource.data.get('reservedUntil', null) == null;
+    }
+
+    // Clients cannot move a product into or out of a checkout lock. Functions do that.
+    function clientCannotReserveOrSell() {
+      return !(request.resource.data.status in ['RESERVED', 'SOLD'])
+        && !(resource.data.status in ['RESERVED', 'SOLD']);
+    }
+
+    function photosInRange() {
+      return request.resource.data.photoUrls is list
+        && request.resource.data.photoUrls.size() >= 2
+        && request.resource.data.photoUrls.size() <= 5;
+    }
+
+    function adminClearedPhotos() {
+      return isAdmin()
+        && request.resource.data.photoUrls is list
+        && request.resource.data.photoUrls.size() == 0
+        && request.resource.data.imagesPurgedAt is string;
+    }
+
+    function purgeStampUntouched() {
+      return request.resource.data.get('imagesPurgedAt', null) == resource.data.get('imagesPurgedAt', null);
+    }
+
+    match /products/{productId} {
+      allow read: if signedIn() && (
+        resource.data.status == 'ACTIVE'
+        || isOperator()
+        || resource.data.sellerId == request.auth.uid
+      );
+      allow create: if signedIn()
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.status in ['PENDING_APPROVAL', 'ACTIVE']
+        && request.resource.data.condition in ['NEW', 'USED']
+        && productIsPublic(request.resource.data)
+        && clientLockFieldsClear()
+        && photosInRange()
+        && request.resource.data.get('imagesPurgedAt', null) == null;
+      allow update: if reservationUntouched()
+        && clientCannotReserveOrSell()
+        && (
+          (isOperator() && (photosInRange() || adminClearedPhotos()) && (adminClearedPhotos() || purgeStampUntouched()))
+          || (signedIn()
+            && resource.data.sellerId == request.auth.uid
+            && resource.data.status in ['PENDING_APPROVAL', 'ACTIVE', 'REJECTED']
+            && request.resource.data.sellerId == resource.data.sellerId
+            && request.resource.data.status in ['PENDING_APPROVAL', 'ACTIVE']
+            && productIsPublic(request.resource.data)
+            && photosInRange()
+            && purgeStampUntouched())
+        );
+      allow delete: if isAdmin()
+        || (signedIn() && resource.data.sellerId == request.auth.uid);
+
+      // Q&A is written by Cloud Functions so the phone/LINE filter cannot be skipped.
+      match /questions/{questionId} {
+        allow read: if signedIn();
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Buyers and sellers read only their own orders. Writes stay in Cloud Functions.
+    match /orders/{orderId} {
+      allow read: if isOperator()
+        || (signedIn() && (
+          resource.data.buyerId == request.auth.uid
+          || resource.data.sellerId == request.auth.uid
+          || (isDriver() && resource.data.driverId == request.auth.uid)
+        ));
+      allow create, update, delete: if false;
+
+      match /buyer_secret/{docId} {
+        allow read: if isAdmin()
+          || (signedIn()
+            && get(/databases/$(database)/documents/orders/$(orderId)).data.buyerId == request.auth.uid);
+        allow write: if false;
+      }
+    }
+
+    match /used_slips/{transRef} {
+      allow read: if isOperator();
+      allow create, update, delete: if false;
+    }
+
+    match /ledger_entries/{entryId} {
+      allow read: if isOperator()
+        || (signedIn() && resource.data.sellerId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /delivery_trips/{tripId} {
+      allow read: if isOperator()
+        || (signedIn() && (
+          resource.data.driverId == request.auth.uid
+          || request.auth.uid in resource.data.get('participantIds', [])
+        ));
+      allow create, update, delete: if false;
+    }
+
+    match /payout_batches/{batchId} {
+      allow read: if isOperator()
+        || (signedIn() && resource.data.sellerId == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /receipts/{receiptId} {
+      allow read: if isOperator()
+        || (signedIn() && resource.data.targetUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /kshop_reconciliations/{day} {
+      allow read: if isOperator();
+      allow create, update, delete: if false;
+    }
+  }
+}

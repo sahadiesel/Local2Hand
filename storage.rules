@@ -1,0 +1,172 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return signedIn() && (
+        request.auth.token.admin == true
+        || request.auth.token.email == 'sahadiesel@gmail.com'
+      );
+    }
+
+    function userDoc() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid));
+    }
+
+    function hasRole(role) {
+      return signedIn()
+        && firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        && role in userDoc().data.get('roles', []);
+    }
+
+    function isOperator() {
+      return isSuperAdmin() || hasRole('admin') || hasRole('staff');
+    }
+
+    function standardImage() {
+      return request.resource.size <= 500 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    function slipImage() {
+      return request.resource.size <= 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    function orderDoc(orderId) {
+      return firestore.get(/databases/(default)/documents/orders/$(orderId));
+    }
+
+    function orderExists(orderId) {
+      return firestore.exists(/databases/(default)/documents/orders/$(orderId));
+    }
+
+    function isOrderBuyer(orderId) {
+      return signedIn()
+        && orderExists(orderId)
+        && orderDoc(orderId).data.buyerId == request.auth.uid;
+    }
+
+    function isOrderParty(orderId) {
+      return signedIn()
+        && orderExists(orderId)
+        && (
+          orderDoc(orderId).data.buyerId == request.auth.uid
+          || orderDoc(orderId).data.sellerId == request.auth.uid
+        );
+    }
+
+    function tripDoc(tripId) {
+      return firestore.get(/databases/(default)/documents/delivery_trips/$(tripId));
+    }
+
+    function tripExists(tripId) {
+      return firestore.exists(/databases/(default)/documents/delivery_trips/$(tripId));
+    }
+
+    function isTripDriver(tripId) {
+      return signedIn()
+        && tripExists(tripId)
+        && tripDoc(tripId).data.driverId == request.auth.uid;
+    }
+
+    function canUploadProofs() {
+      return isSuperAdmin() || hasRole('driver') || hasRole('admin');
+    }
+
+    function isAdminAccount() {
+      return isSuperAdmin() || hasRole('admin');
+    }
+
+    function payoutBatchDoc(batchId) {
+      return firestore.get(/databases/(default)/documents/payout_batches/$(batchId));
+    }
+
+    function isPayoutSeller(batchId) {
+      return signedIn()
+        && firestore.exists(/databases/(default)/documents/payout_batches/$(batchId))
+        && payoutBatchDoc(batchId).data.sellerId == request.auth.uid;
+    }
+
+    match /kyc_docs/{uid}/{fileName} {
+      allow read: if isOperator() || (signedIn() && request.auth.uid == uid);
+      allow create, update: if standardImage() && (isOperator() || (signedIn() && request.auth.uid == uid));
+      allow delete: if isOperator() || (signedIn() && request.auth.uid == uid);
+    }
+
+    match /order_slips/{orderId}/{fileName} {
+      allow read: if isOperator() || isOrderBuyer(orderId);
+      allow create: if slipImage()
+        && isOrderBuyer(orderId)
+        && orderDoc(orderId).data.status == 'RESERVED';
+      allow update, delete: if false;
+    }
+
+    match /products/{sellerId}/{productId}/{fileName} {
+      allow read: if signedIn();
+      allow create, update: if standardImage() && signedIn() && request.auth.uid == sellerId;
+      allow delete: if isOperator() || (signedIn() && request.auth.uid == sellerId);
+    }
+
+    match /payout_slips/{batchId}/{fileName} {
+      allow read: if isAdminAccount() || isPayoutSeller(batchId);
+      allow create: if slipImage() && isAdminAccount();
+      allow update, delete: if false;
+    }
+
+    match /refund_slips/{orderId}/{fileName} {
+      allow read: if isAdminAccount() || isOrderParty(orderId);
+      allow create: if slipImage() && isAdminAccount();
+      allow update, delete: if false;
+    }
+
+    match /claim_evidence/{orderId}/{fileName} {
+      allow read: if isAdminAccount() || isOrderParty(orderId);
+      allow create: if standardImage()
+        && isOrderBuyer(orderId)
+        && orderDoc(orderId).data.status == 'DELIVERED';
+      allow update, delete: if false;
+    }
+
+    match /trip_proofs/{tripId}/{orderId}/{kind}/{fileName} {
+      allow read: if isOperator() || isTripDriver(tripId) || isOrderParty(orderId);
+      allow create: if standardImage()
+        && isTripDriver(tripId)
+        && canUploadProofs()
+        && (kind == 'pickup' || kind == 'dropoff')
+        && tripDoc(tripId).data.status in ['PLANNED', 'IN_PROGRESS'];
+      allow update, delete: if false;
+    }
+
+    match /{prefix}/{rest=**} {
+      allow read: if signedIn()
+        && prefix != 'kyc_docs'
+        && prefix != 'order_slips'
+        && prefix != 'products'
+        && prefix != 'trip_proofs'
+        && prefix != 'claim_evidence'
+        && prefix != 'payout_slips'
+        && prefix != 'refund_slips';
+      allow create, update: if signedIn()
+        && prefix != 'kyc_docs'
+        && prefix != 'order_slips'
+        && prefix != 'products'
+        && prefix != 'trip_proofs'
+        && prefix != 'claim_evidence'
+        && prefix != 'payout_slips'
+        && prefix != 'refund_slips'
+        && standardImage();
+      allow delete: if signedIn()
+        && prefix != 'kyc_docs'
+        && prefix != 'order_slips'
+        && prefix != 'products'
+        && prefix != 'trip_proofs'
+        && prefix != 'claim_evidence'
+        && prefix != 'payout_slips'
+        && prefix != 'refund_slips';
+    }
+  }
+}

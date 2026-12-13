@@ -1,0 +1,461 @@
+/** Firestore shapes shared by the app, admin dashboard, and Cloud Functions. */
+
+export type UserRole = 'buyer' | 'seller' | 'driver' | 'staff' | 'admin';
+
+/** Firebase Auth email that is a super admin even without a custom claim. `email_verified` is not required. */
+export const SUPER_ADMIN_EMAIL = 'sahadiesel@gmail.com';
+
+export type VerificationStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
+
+/** One operator decision on `users/{uid}.verificationHistory`. */
+export interface VerificationReviewEvent {
+  status: VerificationStatus;
+  at: string;
+  reason: string | null;
+}
+
+export interface VerificationDocs {
+  nationalId: string | null;
+  driverLicense: string | null;
+  bankBook: string | null;
+}
+
+export function emptyVerificationDocs(): VerificationDocs {
+  return { nationalId: null, driverLicense: null, bankBook: null };
+}
+
+/** Buyer/seller toggles from the mobile app. Privileged roles already on the profile stay put. */
+export function mergeSelfServiceRoles(current: readonly UserRole[], buyer: boolean, seller: boolean): UserRole[] {
+  const next: UserRole[] = current.filter((role) => role === 'admin' || role === 'staff' || role === 'driver');
+  if (buyer) next.push('buyer');
+  if (seller) next.push('seller');
+  return next;
+}
+
+export interface GeoPoint {
+  lat: number;
+  lng: number;
+}
+
+export function isGeoPoint(value: unknown): value is GeoPoint {
+  if (value === null || typeof value !== 'object') return false;
+  const point = value as { lat?: unknown; lng?: unknown };
+  return typeof point.lat === 'number' && Number.isFinite(point.lat)
+    && typeof point.lng === 'number' && Number.isFinite(point.lng);
+}
+
+export interface BankAccount {
+  bankCode: string;
+  accountNumber: string;
+  accountName: string;
+  promptPayId: string;
+}
+
+/** `users/{uid}` — public profile. Contact details do not live here. */
+export interface UserPublicProfile {
+  displayName: string;
+  avatarUrl: string | null;
+  roles: UserRole[];
+  rating: number;
+  verificationStatus: VerificationStatus | null;
+  /** ISO time of the latest operator approve / reject / suspend. */
+  verificationReviewedAt: string | null;
+  /** Append-only log of operator decisions. Members do not write this. */
+  verificationHistory: VerificationReviewEvent[];
+  createdAt: string;
+}
+
+/**
+ * `users/{uid}/private/profile`
+ * Readable by the owner, an admin, and a driver listed in `activeDriverIds`.
+ * `activeDriverIds` is maintained by Cloud Functions while a trip is active.
+ */
+export interface PrivateProfile {
+  phone: string;
+  fullName: string;
+  exactAddress: string;
+  location: GeoPoint;
+  bankAccount: BankAccount;
+  activeDriverIds: string[];
+  rejectionReason: string | null;
+  verificationDocs: VerificationDocs;
+  updatedAt: string;
+}
+
+/**
+ * What a client may read from `private/profile`.
+ * KYC can be saved before the address form, so `location` and `bankAccount` may be absent.
+ */
+export interface PrivateProfileRecord {
+  phone: string;
+  fullName: string;
+  exactAddress: string;
+  location: GeoPoint | null;
+  bankAccount: BankAccount | null;
+  activeDriverIds: string[];
+  rejectionReason: string | null;
+  verificationDocs: VerificationDocs;
+  updatedAt: string;
+}
+
+function readText(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function readHttpUrl(value: unknown): string | null {
+  return typeof value === 'string' && /^https:\/\//.test(value) ? value : null;
+}
+
+/** Normalize a partial Firestore document. A missing pin stays null instead of crashing callers. */
+export function readPrivateProfile(data: unknown): PrivateProfileRecord {
+  const raw = data !== null && typeof data === 'object' ? data as Record<string, unknown> : {};
+  const docs = raw.verificationDocs !== null && typeof raw.verificationDocs === 'object'
+    ? raw.verificationDocs as Record<string, unknown>
+    : {};
+  const bank = raw.bankAccount !== null && typeof raw.bankAccount === 'object'
+    ? raw.bankAccount as Record<string, unknown>
+    : null;
+  const ids = Array.isArray(raw.activeDriverIds)
+    ? raw.activeDriverIds.filter((id): id is string => typeof id === 'string')
+    : [];
+  return {
+    phone: readText(raw.phone),
+    fullName: readText(raw.fullName),
+    exactAddress: readText(raw.exactAddress),
+    location: isGeoPoint(raw.location) ? raw.location : null,
+    bankAccount: bank
+      ? {
+          bankCode: readText(bank.bankCode),
+          accountNumber: readText(bank.accountNumber),
+          accountName: readText(bank.accountName),
+          promptPayId: readText(bank.promptPayId),
+        }
+      : null,
+    activeDriverIds: ids,
+    rejectionReason: typeof raw.rejectionReason === 'string' ? raw.rejectionReason : null,
+    verificationDocs: {
+      nationalId: readHttpUrl(docs.nationalId),
+      driverLicense: readHttpUrl(docs.driverLicense),
+      bankBook: readHttpUrl(docs.bankBook),
+    },
+    updatedAt: readText(raw.updatedAt),
+  };
+}
+
+export type ItemCondition = 'NEW' | 'USED';
+export type ItemSize = 'S' | 'M' | 'L';
+export type ProductStatus = 'PENDING_APPROVAL' | 'ACTIVE' | 'RESERVED' | 'SOLD' | 'REMOVED' | 'REJECTED';
+
+/** `products/{productId}` — no phone, exact address, bank account, or exact coordinates. */
+export interface Product {
+  sellerId: string;
+  title: string;
+  description: string;
+  category: string;
+  condition: ItemCondition;
+  price: number;
+  size: ItemSize;
+  photoUrls: string[];
+  approxAreaText: string;
+  approxGeoHash: string;
+  status: ProductStatus;
+  moderationNote: string | null;
+  /** Set by checkout functions while status is `RESERVED`. Clients cannot write these. */
+  reservedOrderId: string | null;
+  reservedUntil: string | null;
+  /** Set when an admin purge clears `photoUrls`. Sellers cannot set this. */
+  imagesPurgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * `products/{productId}/questions/{questionId}`
+ * Question and answer text must pass the contact filter before a function writes them.
+ */
+export interface ProductQuestion {
+  askerId: string;
+  question: string;
+  answer: string | null;
+  answeredAt: string | null;
+  createdAt: string;
+}
+
+export type OrderStatus =
+  | 'RESERVED'
+  | 'EXPIRED'
+  | 'PAID'
+  | 'ASSIGNED'
+  | 'ASSIGNED_TRIP'
+  | 'PICKED_UP'
+  | 'DELIVERED'
+  | 'PICKUP_REJECTED'
+  | 'DISPUTED'
+  | 'SETTLED'
+  | 'CANCELLED'
+  | 'REFUNDED';
+
+/** Seller's pickup window after payment. No buyer phone or address. */
+export interface PickupReady {
+  windowText: string;
+  note: string;
+  readyAt: string;
+}
+
+export interface OrderPayment {
+  transRef: string | null;
+  slipTime: string | null;
+  receiverRef: string | null;
+  receiverName: string | null;
+  provider: string | null;
+  verifiedAt: string | null;
+}
+
+/** `orders/{orderId}` — clients cannot write this collection. */
+export interface Order {
+  productId: string;
+  productTitle: string;
+  productPhotoUrl: string | null;
+  buyerId: string;
+  sellerId: string;
+  size: ItemSize;
+  itemPrice: number;
+  commission: number;
+  deliveryFee: number;
+  totalBuyerPay: number;
+  sellerNet: number;
+  routeDistanceKm: number;
+  isEstimatedDistance: boolean;
+  reservedUntil: string;
+  qrPayload: string | null;
+  slipMockEnabled: boolean;
+  slipStoragePath: string | null;
+  pickupReady: PickupReady | null;
+  status: OrderStatus;
+  payment: OrderPayment;
+  deliveryTripId: string | null;
+  driverId: string | null;
+  /** Catalog photos copied at trip assignment so the driver can compare the item. */
+  productPhotoUrls: string[];
+  /** HMAC-SHA256 of the 4-digit delivery code. The plaintext is not on this document. */
+  deliveryOtpHash: string | null;
+  deliveryOtpAttempts: number;
+  deliveredAt: string | null;
+  /** `deliveredAt + claimWindowHours`. Null until delivery. */
+  claimDeadlineAt: string | null;
+  /** When the seller payable may be paid. Null while a claim holds the money. */
+  payoutEligibleAt: string | null;
+  claim: OrderClaim;
+  payoutBatchId: string | null;
+  payoutSlipUrl: string | null;
+  settledAt: string | null;
+  buyerRefundSlipUrl: string | null;
+  refundedAt: string | null;
+  imagesPurgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ClaimStatus = 'NONE' | 'OPEN' | 'RESOLVED_REJECTED' | 'RESOLVED_DISCOUNT' | 'RESOLVED_RETURN';
+export type ReturnFeeStatus = 'NONE' | 'PENDING_SELLER_PAYMENT' | 'PAID' | 'DEDUCTED';
+
+/** Claim record on `orders/{orderId}`. `NONE` until the buyer opens one. */
+export interface OrderClaim {
+  status: ClaimStatus;
+  openedAt: string | null;
+  reason: string | null;
+  evidenceImageUrls: string[];
+  agreedDiscountAmount: number | null;
+  adjustedItemPrice: number | null;
+  adjustedCommissionFee: number | null;
+  adjustedSellerNetPayout: number | null;
+  buyerRefundAmount: number | null;
+  returnDeliveryFee: number | null;
+  returnFeeStatus: ReturnFeeStatus;
+  returnFeeQrPayload: string | null;
+  resolvedAt: string | null;
+  adminNote: string | null;
+}
+
+export type DeliveryStopKind = 'PICKUP' | 'DROPOFF';
+export type DeliveryStopStatus = 'PENDING' | 'DONE' | 'REJECTED';
+export type DeliveryTripStatus = 'PLANNED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+
+export interface DeliveryStop {
+  orderId: string;
+  kind: DeliveryStopKind;
+  userId: string;
+  sequence: number;
+  status: DeliveryStopStatus;
+  note: string | null;
+  proofImageUrls: string[];
+}
+
+export interface DeliveryPod {
+  photoUrl: string | null;
+  confirmedAt: string | null;
+}
+
+/** `delivery_trips/{tripId}` — no coordinates, phone, or exact address. */
+export interface DeliveryTrip {
+  driverId: string;
+  tripDate: string;
+  vehiclePlate: string;
+  status: DeliveryTripStatus;
+  orderIds: string[];
+  participantIds: string[];
+  stops: DeliveryStop[];
+  pod: DeliveryPod;
+  imagesPurgedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type LedgerEntryType = 'SELLER_PAYABLE' | 'COMPANY_REVENUE' | 'BUYER_REFUND_PAYABLE' | 'SELLER_RETURN_FEE_RECEIVABLE' | 'PAY_OUT' | 'REFUND';
+export type LedgerEntryStatus = 'PENDING' | 'SETTLED';
+
+/** `ledger_entries/{entryId}` — escrow liability vs company revenue. */
+export interface LedgerEntry {
+  orderId: string;
+  buyerId: string;
+  sellerId: string;
+  type: LedgerEntryType;
+  amount: number;
+  currency: 'THB';
+  status: LedgerEntryStatus;
+  breakdown?: {
+    commission?: number;
+    deliveryFee?: number;
+  };
+  transRef: string;
+  /** How an admin closed a seller return-fee receivable. */
+  settledVia?: 'PAID' | 'DEDUCTED';
+  createdAt: string;
+}
+
+/** `used_slips/{transRef}` — document id is the bank transfer reference. */
+export interface UsedSlip {
+  transRef: string;
+  orderId: string;
+  amount: number;
+  slipTime: string;
+  receiverRef: string | null;
+  receiverName: string | null;
+  createdAt: string;
+}
+
+export type PayoutBatchStatus = 'PENDING' | 'PAID';
+
+/** `payout_batches/{batchId}` — one seller's payout after the claim window. */
+export interface PayoutBatch {
+  serviceDate: string;
+  sellerId: string;
+  orderIds: string[];
+  netAmount: number;
+  /** PromptPay payload with `netAmount` locked in tag 54. Null when the seller has no PromptPay id. */
+  qrPayload: string | null;
+  status: PayoutBatchStatus;
+  slipUrl: string | null;
+  paidAt: string | null;
+  adminId: string | null;
+  createdAt: string;
+}
+
+export type ReceiptKind = 'SELLER_COMMISSION' | 'BUYER_DELIVERY' | 'SELLER_RETURN_DELIVERY' | 'ORDER_SUMMARY';
+
+/** Copy of `receiptIssuer` at the moment the receipt was issued. */
+export interface ReceiptIssuerSnapshot {
+  name: string;
+  address: string;
+  phone: string;
+  taxId: string;
+  footerNote: string;
+}
+
+export interface ReceiptLine {
+  label: string;
+  amount: number;
+}
+
+/** `receipts/{orderId}__{kind}`. `number` is the printed document number. */
+export interface Receipt {
+  number: string;
+  kind: ReceiptKind;
+  orderId: string;
+  targetUid: string;
+  lines: ReceiptLine[];
+  total: number;
+  issuerSnapshot: ReceiptIssuerSnapshot;
+  batchId: string | null;
+  createdAt: string;
+}
+
+/** `kshop_reconciliations/{YYYY-MM-DD}` in the Bangkok calendar. */
+export interface KShopReconciliation {
+  date: string;
+  systemPayIn: number;
+  kshopReported: number;
+  difference: number;
+  orderIds: string[];
+  note: string | null;
+  adminId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const collectionNames = {
+  users: 'users',
+  products: 'products',
+  orders: 'orders',
+  usedSlips: 'used_slips',
+  deliveryTrips: 'delivery_trips',
+  ledgerEntries: 'ledger_entries',
+  payoutBatches: 'payout_batches',
+  receipts: 'receipts',
+  kshopReconciliations: 'kshop_reconciliations',
+  appConfig: 'app_config',
+} as const;
+
+export const BUSINESS_RULES_DOC_ID = 'business_rules';
+export const RECEIPT_SEQUENCES_DOC_ID = 'receipt_sequences';
+
+/** Twelve paths. Private profile and Q&A sit under a parent. `app_config/business_rules` is the live rate card. */
+export const CORE_COLLECTION_PATHS = [
+  'users/{uid}',
+  'users/{uid}/private/profile',
+  'products/{productId}',
+  'products/{productId}/questions/{questionId}',
+  'orders/{orderId}',
+  'used_slips/{transRef}',
+  'delivery_trips/{tripId}',
+  'ledger_entries/{entryId}',
+  'payout_batches/{batchId}',
+  'receipts/{receiptId}',
+  'kshop_reconciliations/{day}',
+  'app_config/business_rules',
+] as const;
+
+export function privateProfilePath(uid: string): string {
+  return `users/${uid}/private/profile`;
+}
+
+export function productQuestionPath(productId: string, questionId: string): string {
+  return `products/${productId}/questions/${questionId}`;
+}
+
+export function businessRulesPath(): string {
+  return `${collectionNames.appConfig}/${BUSINESS_RULES_DOC_ID}`;
+}
+
+export function receiptSequencesPath(): string {
+  return `${collectionNames.appConfig}/${RECEIPT_SEQUENCES_DOC_ID}`;
+}
+
+export function receiptDocId(orderId: string, kind: ReceiptKind): string {
+  return `${orderId}__${kind}`;
+}
+
+/** Plaintext delivery OTP. Part of `orders`, readable by the buyer and an admin. */
+export function deliveryOtpPath(orderId: string): string {
+  return `orders/${orderId}/buyer_secret/delivery_otp`;
+}
