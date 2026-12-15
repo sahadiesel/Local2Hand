@@ -81,6 +81,9 @@ describe('30-day photo purge', () => {
     expect(isPurgeableMediaPath('payout_slips/batch-1/slip.jpg')).toBe(false);
     expect(isPurgeableMediaPath('refund_slips/order-1/slip.jpg')).toBe(false);
     expect(isPurgeableMediaPath('claim_evidence/order-1/a.jpg')).toBe(false);
+    expect(isProtectedMediaPath('support_attachments/ticket_01/a.jpg')).toBe(true);
+    expect(isPurgeableMediaPath('support_attachments/ticket_01/a.jpg')).toBe(false);
+    expect(() => pathsSafeToDelete(['support_attachments/ticket_01/a.jpg'])).toThrow(/support attachment/i);
     expect(() => pathsSafeToDelete(['payout_slips/batch-1/slip.jpg'])).toThrow(/payout slip/i);
     expect(() => pathsSafeToDelete(['refund_slips/order-1/slip.jpg'])).toThrow(/refund slip/i);
     expect(() => pathsSafeToDelete(['claim_evidence/order-1/a.jpg'])).toThrow(/unknown/i);

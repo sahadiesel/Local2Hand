@@ -6,15 +6,21 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import {
   collectionNames,
   decodeGeohash,
+  filterBranchCatalog,
   haversineKm,
   isGeoPoint,
+  resolveBranchForLocation,
+  type CatalogSort,
   type ItemCondition,
   type Product,
 } from '@local2hand/shared';
 import { useAuth } from '../auth/AuthContext';
 import { Choice } from '../components/ui';
 import { requireDb } from '../firebase/client';
+import { useActiveBranches } from '../lib/branches';
+import { SellerTrust } from '../components/SellerTrust';
 import { CONDITION_LABEL, PRODUCT_CATEGORIES, baht, formatDistanceKm } from '../lib/catalog';
+import { useSellerStats } from '../lib/sellerStats';
 import { colors, space } from '../theme';
 import type { FeedStackParamList } from '../navigation/types';
 
@@ -27,7 +33,9 @@ function readProduct(id: string, data: Record<string, unknown>): Row | null {
 
 export function FeedScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<FeedStackParamList>>();
-  const { privateProfile } = useAuth();
+  const { privateProfile, profile } = useAuth();
+  const branches = useActiveBranches();
+  const [branchId, setBranchId] = useState('');
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -36,9 +44,24 @@ export function FeedScreen() {
   const [condition, setCondition] = useState<'ทั้งหมด' | ItemCondition>('ทั้งหมด');
   const [minPrice, setMinPrice] = useState('');
   const [maxPrice, setMaxPrice] = useState('');
+  const [sort, setSort] = useState<CatalogSort>('newest');
 
   useEffect(() => {
-    const feed = query(collection(requireDb(), collectionNames.products), where('status', '==', 'ACTIVE'));
+    if (branchId || branches.length === 0) return;
+    const pin = isGeoPoint(privateProfile?.location) ? privateProfile.location : null;
+    const matched = pin ? resolveBranchForLocation(pin.lat, pin.lng, branches) : null;
+    const saved = branches.find((branch) => branch.id === profile?.branchId);
+    const headquarters = branches.find((branch) => branch.isHeadquarters) ?? branches[0];
+    setBranchId(matched?.id ?? saved?.id ?? headquarters?.id ?? '');
+  }, [branchId, branches, privateProfile?.location, profile?.branchId]);
+
+  useEffect(() => {
+    if (!branchId) return undefined;
+    const feed = query(
+      collection(requireDb(), collectionNames.products),
+      where('branchId', '==', branchId),
+      where('status', '==', 'ACTIVE'),
+    );
     return onSnapshot(
       feed,
       (snap) => {
@@ -53,23 +76,30 @@ export function FeedScreen() {
         setLoading(false);
       },
     );
-  }, []);
+  }, [branchId]);
 
   const visible = useMemo(() => {
     const min = minPrice.trim() === '' ? null : Number(minPrice);
     const max = maxPrice.trim() === '' ? null : Number(maxPrice);
-    const needle = search.trim().toLowerCase();
-    return rows.filter((row) => {
-      if (category !== 'ทั้งหมด' && row.category !== category) return false;
-      if (condition !== 'ทั้งหมด' && row.condition !== condition) return false;
-      if (needle && !row.title.toLowerCase().includes(needle)) return false;
-      if (min !== null && Number.isFinite(min) && row.price < min) return false;
-      if (max !== null && Number.isFinite(max) && row.price > max) return false;
-      return true;
+    const priced = filterBranchCatalog(rows.map((row) => ({
+      ...row,
+      description: typeof row.description === 'string' ? row.description : '',
+      createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
+      branchId: row.branchId ?? branchId,
+    })), {
+      branchId,
+      search,
+      category,
+      minPrice: min !== null && Number.isFinite(min) ? min : null,
+      maxPrice: max !== null && Number.isFinite(max) ? max : null,
+      sort,
     });
-  }, [rows, category, condition, search, minPrice, maxPrice]);
+    return priced.filter((row) => condition === 'ทั้งหมด' || row.condition === condition);
+  }, [rows, branchId, category, condition, search, minPrice, maxPrice, sort]);
+  const sellerStats = useSellerStats(visible.map((row) => row.sellerId));
 
   const origin = isGeoPoint(privateProfile?.location) ? privateProfile.location : null;
+  const branchName = branches.find((branch) => branch.id === branchId)?.name ?? '';
 
   return (
     <FlatList
@@ -79,10 +109,16 @@ export function FeedScreen() {
       keyExtractor={(item) => item.id}
       ListHeaderComponent={
         <View style={styles.filters}>
+          <Text style={styles.branchTitle}>{branchName ? `สาขา${branchName}` : 'เลือกสาขา'}</Text>
+          <View style={styles.row}>
+            {branches.map((branch) => (
+              <Choice key={branch.id} label={branch.name} selected={branch.id === branchId} onPress={() => setBranchId(branch.id)} />
+            ))}
+          </View>
           <TextInput
             value={search}
             onChangeText={setSearch}
-            placeholder="ค้นหาชื่อสินค้า"
+            placeholder="ค้นหาชื่อหรือรายละเอียดสินค้า"
             placeholderTextColor={colors.muted}
             style={styles.search}
           />
@@ -97,6 +133,11 @@ export function FeedScreen() {
             <Choice label="มือหนึ่ง" selected={condition === 'NEW'} onPress={() => setCondition('NEW')} />
             <Choice label="มือสอง" selected={condition === 'USED'} onPress={() => setCondition('USED')} />
           </View>
+          <View style={styles.row}>
+            <Choice label="ใหม่ล่าสุด" selected={sort === 'newest'} onPress={() => setSort('newest')} />
+            <Choice label="ราคาต่ำ → สูง" selected={sort === 'price_asc'} onPress={() => setSort('price_asc')} />
+            <Choice label="ราคาสูง → ต่ำ" selected={sort === 'price_desc'} onPress={() => setSort('price_desc')} />
+          </View>
           <View style={styles.priceRow}>
             <TextInput value={minPrice} onChangeText={setMinPrice} keyboardType="number-pad" placeholder="ราคาต่ำสุด" placeholderTextColor={colors.muted} style={styles.price} />
             <TextInput value={maxPrice} onChangeText={setMaxPrice} keyboardType="number-pad" placeholder="ราคาสูงสุด" placeholderTextColor={colors.muted} style={styles.price} />
@@ -105,7 +146,7 @@ export function FeedScreen() {
           {error ? <Text style={styles.error}>{error}</Text> : null}
         </View>
       }
-      ListEmptyComponent={loading ? undefined : <Text style={styles.empty}>ยังไม่มีสินค้าในฟีด ลองปิดตัวกรอง หรือให้ผู้ขายเปิดสถานะ ACTIVE</Text>}
+      ListEmptyComponent={loading ? undefined : <Text style={styles.empty}>{branchName ? `ยังไม่มีสินค้าในสาขา${branchName}` : 'ยังไม่มีสินค้าในฟีด'}</Text>}
       renderItem={({ item }) => {
         let distance = '';
         if (origin && item.approxGeoHash) {
@@ -120,6 +161,7 @@ export function FeedScreen() {
           <Pressable style={styles.card} onPress={() => navigation.navigate('ProductDetail', { productId: item.id })}>
             <Text style={styles.title}>{item.title}</Text>
             <Text style={styles.priceText}>{baht(item.price)}</Text>
+            <SellerTrust stats={sellerStats[item.sellerId]} />
             <Text style={styles.meta}>{CONDITION_LABEL[item.condition] ?? item.condition} · {item.category}</Text>
             <Text style={styles.meta}>
               {distance ? `${distance} · ` : ''}{item.approxAreaText || 'ในพื้นที่ให้บริการ'}
@@ -135,6 +177,7 @@ const styles = StyleSheet.create({
   list: { backgroundColor: colors.bg },
   content: { gap: 12, padding: space.md, paddingBottom: 32 },
   filters: { gap: 10, marginBottom: 8 },
+  branchTitle: { color: colors.ink, fontSize: 18, fontWeight: '800' },
   search: {
     backgroundColor: colors.card,
     borderColor: colors.line,

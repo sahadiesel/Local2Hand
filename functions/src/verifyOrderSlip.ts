@@ -181,6 +181,7 @@ export const verifyOrderSlip = onCall(callOptions, async (request) => {
     });
     const decision = settlementForVerifiedSlip({
       orderId,
+      branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
       party,
       facts,
       slip: {

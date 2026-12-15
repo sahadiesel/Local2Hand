@@ -10,6 +10,13 @@ await build({
   target: 'node24',
   format: 'cjs',
   outfile: 'lib/index.js',
-  external: ['firebase-admin', 'firebase-admin/*', 'firebase-functions', 'firebase-functions/*'],
+  external: [
+    'firebase-admin',
+    'firebase-admin/*',
+    'firebase-functions',
+    'firebase-functions/*',
+    '@google-cloud/firestore',
+    '@google-cloud/firestore/*',
+  ],
   logLevel: 'info',
 });

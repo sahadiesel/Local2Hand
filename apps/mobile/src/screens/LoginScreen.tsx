@@ -12,6 +12,7 @@ import { Choice, Field, Notice, PrimaryButton } from '../components/ui';
 import { PhoneRecaptcha, type PhoneRecaptchaHandle } from '../components/PhoneRecaptcha';
 import { callableMessage, getFirebaseConfig, isFirebaseConfigured, requireAuth } from '../firebase/client';
 import { toE164Thai } from '../lib/catalog';
+import { expoGoOtpMessage, phoneAuthRuntime } from '../lib/phoneAuth';
 import { colors, space } from '../theme';
 
 export function LoginScreen() {
@@ -27,18 +28,31 @@ export function LoginScreen() {
   const recaptcha = useRef<PhoneRecaptchaHandle>(null);
 
   async function sendCode() {
+    const blocked = expoGoOtpMessage();
+    if (blocked) {
+      Alert.alert('ส่งรหัส OTP ไม่ได้', blocked);
+      return;
+    }
     const e164 = toE164Thai(phone);
     if (!e164) {
       Alert.alert('เบอร์ไม่ถูกต้อง', 'ใส่เบอร์ไทย 9–10 หลัก เช่น 0812345678');
       return;
     }
-    if (!recaptcha.current) return;
+    const verifier = recaptcha.current;
+    if (!verifier || typeof verifier.verify !== 'function') {
+      Alert.alert('ส่งรหัส OTP ไม่ได้', 'ยืนยันตัวตนก่อนส่งรหัสไม่สำเร็จ ลองอีกครั้งจากไฟล์ .apk');
+      return;
+    }
     setBusy(true);
     try {
-      const result = await signInWithPhoneNumber(requireAuth(), e164, recaptcha.current);
+      const result = await signInWithPhoneNumber(requireAuth(), e164, verifier);
       setConfirmation(result);
     } catch (error) {
-      Alert.alert('ส่งรหัสไม่สำเร็จ', callableMessage(error));
+      const raw = error instanceof Error ? error.message : '';
+      const fallback = phoneAuthRuntime() === 'expo-go' && /is not a function/i.test(raw)
+        ? expoGoOtpMessage()
+        : null;
+      Alert.alert('ส่งรหัสไม่สำเร็จ', fallback ?? callableMessage(error));
     } finally {
       setBusy(false);
     }
@@ -102,7 +116,7 @@ export function LoginScreen() {
   return (
     <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
       <Text style={styles.brand}>Local2Hand</Text>
-      <Text style={styles.lead}>ซื้อขายของมือสองในรัศมี 30 กม. รอบหาดใหญ่ โดยไม่เปิดเผยเบอร์โทร</Text>
+      <Text style={styles.lead}>ซื้อขายของมือสองใกล้บ้านคุณ โดยไม่เปิดเผยเบอร์โทร</Text>
       <View style={styles.row}>
         <Choice label="อีเมลทดสอบ" selected={mode === 'email'} onPress={() => setMode('email')} />
         <Choice label="เบอร์โทร OTP" selected={mode === 'phone'} onPress={() => setMode('phone')} />
@@ -129,6 +143,7 @@ export function LoginScreen() {
       ) : (
         <View style={styles.card}>
           <Text style={styles.cardTitle}>เข้าสู่ระบบด้วยเบอร์โทร</Text>
+          {expoGoOtpMessage() ? <Notice tone="warn" text={expoGoOtpMessage() ?? ''} /> : null}
           <Field label="เบอร์โทร" keyboardType="phone-pad" value={phone} onChangeText={setPhone} placeholder="0812345678" />
           <PrimaryButton label="ส่งรหัส OTP" onPress={sendCode} busy={busy} />
           <Field label="รหัส OTP" keyboardType="number-pad" value={code} onChangeText={setCode} />

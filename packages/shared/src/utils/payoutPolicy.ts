@@ -13,6 +13,8 @@ export interface ReceiptDraftLine {
 export interface ReceiptDraft {
   kind: ReceiptKind;
   orderId: string;
+  /** Copied from the source order. */
+  branchId: string | null;
   targetUid: string;
   lines: ReceiptDraftLine[];
   total: number;
@@ -23,6 +25,8 @@ export interface PayoutOrderFacts {
   orderId: string;
   buyerId: string;
   sellerId: string;
+  /** Copied onto ledger lines, receipts, and the payout batch. */
+  branchId?: string | null;
   status: string;
   claimStatus: ClaimStatus | string;
   itemPrice: number;
@@ -96,7 +100,7 @@ export function payoutAmount(order: PayoutOrderFacts, nowMs: number): number | n
 
 export function buyerRefundDue(order: PayoutOrderFacts): number | null {
   if (order.refundedAt) return null;
-  if (order.status === 'PICKUP_REJECTED') return roundThb(order.totalBuyerPay);
+  if (order.status === 'PICKUP_REJECTED' || order.status === 'CANCELLED_BY_BUYER') return roundThb(order.totalBuyerPay);
   if (order.claimStatus === 'RESOLVED_RETURN' || order.claimStatus === 'RESOLVED_DISCOUNT') {
     if (order.buyerRefundAmount === null || !(order.buyerRefundAmount > 0)) return null;
     return roundThb(order.buyerRefundAmount);
@@ -107,6 +111,7 @@ export function buyerRefundDue(order: PayoutOrderFacts): number | null {
 export function payoutReceiptDrafts(order: PayoutOrderFacts, issuer: ReceiptIssuerSnapshot): ReceiptDraft[] {
   const commission = roundThb(commissionOf(order));
   const delivery = roundThb(order.deliveryFee);
+  const branchId = order.branchId ?? null;
   const net = order.claimStatus === 'RESOLVED_DISCOUNT' && order.adjustedSellerNetPayout !== null
     ? roundThb(order.adjustedSellerNetPayout)
     : roundThb(order.sellerNet);
@@ -124,6 +129,7 @@ export function payoutReceiptDrafts(order: PayoutOrderFacts, issuer: ReceiptIssu
     {
       kind: 'SELLER_COMMISSION',
       orderId: order.orderId,
+      branchId,
       targetUid: order.sellerId,
       lines: [{ label: 'ค่าคอมมิชชัน', amount: commission }],
       total: commission,
@@ -132,6 +138,7 @@ export function payoutReceiptDrafts(order: PayoutOrderFacts, issuer: ReceiptIssu
     {
       kind: 'BUYER_DELIVERY',
       orderId: order.orderId,
+      branchId,
       targetUid: order.buyerId,
       lines: [{ label: 'ค่าจัดส่ง', amount: delivery }],
       total: delivery,
@@ -140,6 +147,7 @@ export function payoutReceiptDrafts(order: PayoutOrderFacts, issuer: ReceiptIssu
     {
       kind: 'ORDER_SUMMARY',
       orderId: order.orderId,
+      branchId,
       targetUid: order.buyerId,
       lines: summary,
       total: roundThb(order.totalBuyerPay),
@@ -156,6 +164,7 @@ export function returnDeliveryReceiptDraft(order: PayoutOrderFacts, issuer: Rece
   return {
     kind: 'SELLER_RETURN_DELIVERY',
     orderId: order.orderId,
+    branchId: order.branchId ?? null,
     targetUid: order.sellerId,
     lines: [{ label: 'ค่าส่งคืนสินค้า', amount }],
     total: amount,
@@ -257,6 +266,8 @@ export function csvCell(value: string): string {
 export interface LedgerCsvRow {
   createdAt: string;
   orderId: string;
+  branchId?: string | null;
+  branchName?: string | null;
   type: string;
   amount: number;
   status: string;
@@ -267,12 +278,13 @@ export interface LedgerCsvRow {
 
 /** UTF-8 BOM so Excel on Windows keeps Thai headers. */
 export function ledgerCsv(rows: readonly LedgerCsvRow[]): string {
-  const header = ['วันที่', 'ออเดอร์', 'ประเภท', 'จำนวนเงิน', 'สถานะ', 'ผู้ซื้อ', 'ผู้ขาย', 'อ้างอิง'];
+  const header = ['วันที่', 'ออเดอร์', 'สาขา', 'ประเภท', 'จำนวนเงิน', 'สถานะ', 'ผู้ซื้อ', 'ผู้ขาย', 'อ้างอิง'];
   const lines = [
     header.map(csvCell).join(','),
     ...rows.map((row) => [
       row.createdAt,
       row.orderId,
+      row.branchName || row.branchId || '',
       row.type,
       row.amount.toFixed(2),
       row.status,

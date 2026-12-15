@@ -1,15 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { Alert, Image, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { useRoute, type RouteProp } from '@react-navigation/native';
+import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import * as ImagePicker from 'expo-image-picker';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { CLAIM_EVIDENCE_MAX, claimWindowIsOpen } from '@local2hand/shared';
+import { CLAIM_EVIDENCE_MAX, claimWindowIsOpen, orderStatusBanner } from '@local2hand/shared';
 import { useAuth } from '../auth/AuthContext';
+import { DeliveryTimeline } from '../components/DeliveryTimeline';
 import { OrderPapers } from '../components/OrderPapers';
 import { SellerEarnings } from '../components/SellerEarnings';
-import { Notice, PrimaryButton, QuietButton } from '../components/ui';
+import { Choice, Notice, PrimaryButton, QuietButton } from '../components/ui';
 import { callableMessage, functions, requireDb, storage } from '../firebase/client';
 import { compressImageToLimit, STANDARD_IMAGE_MAX_BYTES } from '../lib/images';
 import { useBusinessRules } from '../lib/businessRules';
@@ -37,6 +39,7 @@ function resolutionText(order: OrderView): string | null {
 }
 
 export function OrderDetailScreen() {
+  const navigation = useNavigation<NativeStackNavigationProp<OrdersStackParamList>>();
   const route = useRoute<RouteProp<OrdersStackParamList, 'OrderDetail'>>();
   const { user } = useAuth();
   const rules = useBusinessRules();
@@ -46,6 +49,9 @@ export function OrderDetailScreen() {
   const [proofs, setProofs] = useState<Proof[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [reviewed, setReviewed] = useState(false);
+  const [rating, setRating] = useState(5);
+  const [comment, setComment] = useState('');
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -59,12 +65,58 @@ export function OrderDetailScreen() {
     }, (cause) => setError(callableMessage(cause)));
   }, [route.params.orderId]);
 
+  useEffect(() => {
+    const database = requireDb();
+    return onSnapshot(doc(database, 'reviews', route.params.orderId), (snap) => {
+      setReviewed(snap.exists());
+    });
+  }, [route.params.orderId]);
+
   const isBuyer = Boolean(user && order && order.buyerId === user.uid);
   const isSeller = Boolean(user && order && order.sellerId === user.uid);
   const windowOpen = Boolean(order && claimWindowIsOpen(order.claimDeadlineAt, now));
   const canClaim = Boolean(isBuyer && order && order.status === 'DELIVERED' && order.claim.status === 'NONE' && windowOpen);
   const claimLeft = order?.claimDeadlineAt ? Date.parse(order.claimDeadlineAt) - now : 0;
   const result = order ? resolutionText(order) : null;
+  const banner = order ? orderStatusBanner({ status: order.status, claimStatus: order.claim.status, refundedAt: order.refundedAt }) : null;
+  const canCancel = Boolean(isBuyer && order && (order.status === 'PAID' || order.status === 'ASSIGNED' || order.status === 'ASSIGNED_TRIP'));
+  const canReview = Boolean(isBuyer && order && (order.status === 'DELIVERED' || order.status === 'SETTLED') && !reviewed);
+
+  async function cancelOrder() {
+    if (!functions || !order || !canCancel) return;
+    const client = functions;
+    const current = order;
+    Alert.alert('ยกเลิกคำสั่งซื้อ', 'ระบบจะส่งยอดให้สำนักงานใหญ่ดำเนินการโอนเงินคืน', [
+      { text: 'ไม่ยกเลิก', style: 'cancel' },
+      {
+        text: 'ยกเลิกคำสั่งซื้อ',
+        style: 'destructive',
+        onPress: () => {
+          setBusy(true);
+          setError('');
+          const call = httpsCallable(client, 'cancelPaidOrderBeforePickup');
+          call({ orderId: current.id, reason: 'ผู้ซื้อยกเลิกก่อนรถเข้ารับ' })
+            .catch((cause) => setError(callableMessage(cause)))
+            .finally(() => setBusy(false));
+        },
+      },
+    ]);
+  }
+
+  async function submitReview() {
+    if (!functions || !order || !canReview) return;
+    setBusy(true);
+    setError('');
+    try {
+      const call = httpsCallable(functions, 'submitSellerReview');
+      await call({ orderId: order.id, rating, comment: comment.trim() });
+      setComment('');
+    } catch (cause) {
+      setError(callableMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function addProof(camera: boolean) {
     if (proofs.length >= CLAIM_EVIDENCE_MAX) {
@@ -138,6 +190,11 @@ export function OrderDetailScreen() {
     <ScrollView contentContainerStyle={styles.page}>
       <Text style={styles.title}>{order.productTitle}</Text>
       <Text style={styles.meta}>{ORDER_STATUS_LABEL[order.status] ?? order.status}</Text>
+      <DeliveryTimeline status={order.status} />
+      {banner ? <Notice tone={order.refundedAt ? 'ok' : 'warn'} text={banner} /> : null}
+      {order.buyerCancelReason ? <Text style={styles.meta}>เหตุผลที่ยกเลิก: {order.buyerCancelReason}</Text> : null}
+      {order.refundedAt && order.buyerRefundSlipUrl ? <Image source={{ uri: order.buyerRefundSlipUrl }} style={styles.photo} /> : null}
+      {canCancel ? <PrimaryButton label="ยกเลิกคำสั่งซื้อ" onPress={() => void cancelOrder()} busy={busy} /> : null}
       {error ? <Notice tone="danger" text={error} /> : null}
       {isBuyer ? (
         <Notice
@@ -173,8 +230,30 @@ export function OrderDetailScreen() {
           <PrimaryButton label="แจ้งเคลมสินค้า" onPress={() => void submitClaim()} busy={busy} />
         </View>
       ) : null}
+      {canReview ? (
+        <View style={styles.form}>
+          <Text style={styles.section}>ให้คะแนนผู้ขาย</Text>
+          <View style={styles.row}>
+            {[1, 2, 3, 4, 5].map((star) => (
+              <Choice key={star} label={`${star} ดาว`} selected={rating === star} onPress={() => setRating(star)} />
+            ))}
+          </View>
+          <TextInput
+            value={comment}
+            onChangeText={setComment}
+            placeholder="ความคิดเห็น ไม่ใส่เบอร์โทรหรือไลน์"
+            placeholderTextColor={colors.muted}
+            style={styles.input}
+          />
+          <PrimaryButton label="ให้คะแนนผู้ขาย" onPress={() => void submitReview()} busy={busy} />
+        </View>
+      ) : null}
+      {isBuyer && reviewed && (order.status === 'DELIVERED' || order.status === 'SETTLED') ? (
+        <Notice tone="ok" text="ให้คะแนนผู้ขายแล้ว" />
+      ) : null}
       {isSeller ? <SellerEarnings order={order} rules={rules} /> : null}
       {user ? <OrderPapers order={order} uid={user.uid} isBuyer={isBuyer} isSeller={isSeller} /> : null}
+      <PrimaryButton label="แจ้งปัญหาออเดอร์นี้" onPress={() => navigation.navigate('Support', { orderId: order.id })} />
     </ScrollView>
   );
 }

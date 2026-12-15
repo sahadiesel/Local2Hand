@@ -10,6 +10,7 @@ import {
 } from '@local2hand/shared';
 import { useAdminAuth } from '../auth';
 import { db, functions } from '../firebase';
+import { BranchMark, useHqBranch } from '../hqBranch';
 import { baht } from '../lib/labels';
 import { downloadBytes, loadThaiFont, renderReceiptPdf } from '../lib/receiptPdf';
 
@@ -66,6 +67,7 @@ function readReceipt(data: Record<string, unknown>): Receipt | null {
       footerNote: typeof issuer.footerNote === 'string' ? issuer.footerNote : '',
     },
     batchId: typeof data.batchId === 'string' ? data.batchId : null,
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
   };
 }
@@ -77,6 +79,7 @@ function messageOf(cause: unknown): string {
 
 export function ReconciliationPage() {
   const { pricing } = useAdminAuth();
+  const { branchName } = useHqBranch();
   const today = bangkokDateKey(new Date().toISOString()) ?? '';
   const [date, setDate] = useState(today);
   const [reported, setReported] = useState('');
@@ -105,6 +108,7 @@ export function ReconciliationPage() {
         return [{
           createdAt: data.createdAt,
           orderId: data.orderId,
+          branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
           type: text(data.type),
           amount: data.amount,
           status: text(data.status),
@@ -145,7 +149,9 @@ export function ReconciliationPage() {
   }
 
   function exportCsv() {
-    const rows = ledger.filter((row) => (bangkokDateKey(row.createdAt) ?? '').startsWith(month));
+    const rows = ledger
+      .filter((row) => (bangkokDateKey(row.createdAt) ?? '').startsWith(month))
+      .map((row) => ({ ...row, branchName: branchName(row.branchId) }));
     const csv = ledgerCsv(rows);
     downloadBytes(new TextEncoder().encode(csv), `local2hand-ledger-${month}.csv`, 'text/csv;charset=utf-8');
   }
@@ -216,6 +222,7 @@ export function ReconciliationPage() {
           <div key={receipt.number} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white p-4 shadow-sm">
             <div>
               <p className="font-bold">{receipt.number}</p>
+              <p className="mt-1"><BranchMark branchId={receipt.branchId} /></p>
               <p className="text-sm text-stone-600">{receipt.kind} · {receipt.issuerSnapshot.name} · {baht(receipt.total)}</p>
             </div>
             <button type="button" disabled={busy} onClick={() => void downloadReceipt(receipt)} className="rounded-xl bg-pine px-4 py-2 text-sm font-bold text-white disabled:opacity-50">

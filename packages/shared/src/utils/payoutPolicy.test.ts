@@ -98,6 +98,8 @@ describe('buyer refund due', () => {
     expect(buyerRefundDue(order({ status: 'REFUNDED', claimStatus: 'RESOLVED_RETURN', buyerRefundAmount: 1000 }))).toBe(1000);
     expect(buyerRefundDue(order({ claimStatus: 'RESOLVED_DISCOUNT', buyerRefundAmount: 200 }))).toBe(200);
     expect(buyerRefundDue(order({ status: 'PICKUP_REJECTED', refundedAt: '2026-12-14T00:00:00.000Z' }))).toBeNull();
+    expect(buyerRefundDue(order({ status: 'CANCELLED_BY_BUYER' }))).toBe(1020);
+    expect(buyerRefundDue(order({ status: 'CANCELLED_BY_BUYER', refundedAt: '2026-12-14T00:00:00.000Z' }))).toBeNull();
   });
 });
 
@@ -115,6 +117,7 @@ describe('ledger csv', () => {
     }]);
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv.includes('วันที่')).toBe(true);
+    expect(csv.includes('สาขา')).toBe(true);
     expect(csv.includes('"payout:batch,1"')).toBe(true);
   });
 });

@@ -4,12 +4,16 @@ import {
   businessRulesPath,
   claimEvidenceUrlsAccepted,
   claimWindowIsOpen,
+  canModerateBranch,
   collectionNames,
+  headquartersFinanceDenial,
   discountLedgerPlan,
   inspectText,
   parseBusinessRules,
   readOrderClaim,
+  readSellerStats,
   receiptDocId,
+  recordClaim,
   returnDeliveryReceiptDraft,
   returnLedgerPlan,
   roundThb,
@@ -86,6 +90,7 @@ function writeLedger(input: {
   buyerId: string;
   sellerId: string;
   type: string;
+  branchId: string | null;
   amount: number;
   transRef: string;
   nowIso: string;
@@ -96,6 +101,7 @@ function writeLedger(input: {
   const createdAt = typeof input.existingCreatedAt === 'string' ? input.existingCreatedAt : input.nowIso;
   const body: Record<string, unknown> = {
     orderId: input.orderId,
+    branchId: input.branchId,
     buyerId: input.buyerId,
     sellerId: input.sellerId,
     type: input.type,
@@ -153,9 +159,7 @@ export const openOrderClaim = onCall(callOptions, async (request) => {
 
 export const resolveOrderClaim = onCall(callOptions, async (request) => {
   const uid = requireUid(request.auth?.uid);
-  if (!(await callerIsPurgeAdmin(uid, request.auth?.token))) {
-    throw new HttpsError('permission-denied', 'เฉพาะแอดมิน');
-  }
+  const hq = await callerIsPurgeAdmin(uid, request.auth?.token);
   const orderId = readOrderId(request.data);
   const raw = request.data && typeof request.data === 'object' ? request.data as Record<string, unknown> : {};
   const outcome = raw.outcome;
@@ -173,11 +177,23 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
     const refundRef = ledgerRef(db, orderId, 'buyer_refund');
     const returnRef = ledgerRef(db, orderId, 'seller_return_fee');
     const order = await tx.get(orderRef);
+    const callerSnap = await tx.get(db.collection(collectionNames.users).doc(uid));
     const rulesSnap = await tx.get(rulesRef);
     const sellerLedger = await tx.get(sellerRef);
     const companyLedger = await tx.get(companyRef);
     if (!order.exists) throw new HttpsError('not-found', 'ไม่พบออเดอร์');
     const data = order.data() ?? {};
+    const roles = callerSnap.get('roles');
+    const roleList = Array.isArray(roles) ? roles : [];
+    if (!canModerateBranch({
+      isHqAdmin: hq,
+      isBranchAdmin: roleList.includes('branch_admin'),
+      assignedBranchId: typeof callerSnap.get('assignedBranchId') === 'string' ? callerSnap.get('assignedBranchId') as string : null,
+      branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
+    })) {
+      throw new HttpsError('permission-denied', 'ตัดสินเคลมได้เฉพาะออเดอร์ในสาขาของตัวเอง');
+    }
+    const sellerUser = await tx.get(db.collection(collectionNames.users).doc(text(data.sellerId)));
     const claim = readOrderClaim(data.claim);
     if (data.status !== 'DISPUTED' || claim.status !== 'OPEN') {
       throw new HttpsError('failed-precondition', 'ตัดสินได้เฉพาะเคลมที่ยังเปิดอยู่');
@@ -185,12 +201,20 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
     const rules = parseBusinessRules(rulesSnap.data());
     const nowIso = new Date().toISOString();
     const party = partyOf(data);
+    const orderBranch = typeof data.branchId === 'string' && data.branchId ? data.branchId : null;
     const transRef = text((data.payment as { transRef?: unknown } | undefined)?.transRef);
     const baseClaim = {
       ...claim,
       status: outcome,
       resolvedAt: nowIso,
       adminNote,
+    };
+    const noteClaim = () => {
+      if (!sellerUser.exists) return;
+      tx.set(sellerUser.ref, {
+        sellerStats: recordClaim(readSellerStats(sellerUser.get('sellerStats'))),
+        updatedAt: nowIso,
+      }, { merge: true });
     };
 
     if (outcome === 'RESOLVED_REJECTED') {
@@ -200,6 +224,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
         claim: baseClaim,
         updatedAt: nowIso,
       });
+      noteClaim();
       return;
     }
 
@@ -237,6 +262,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
         ref: sellerRef,
         existingCreatedAt: sellerLedger.get('createdAt'),
         orderId,
+        branchId: orderBranch,
         ...party,
         type: 'SELLER_PAYABLE',
         amount: plan.sellerPayable,
@@ -248,6 +274,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
         ref: companyRef,
         existingCreatedAt: companyLedger.get('createdAt'),
         orderId,
+        branchId: orderBranch,
         ...party,
         type: 'COMPANY_REVENUE',
         amount: plan.companyRevenue,
@@ -260,12 +287,14 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
         ref: refundRef,
         existingCreatedAt: null,
         orderId,
+        branchId: orderBranch,
         ...party,
         type: 'BUYER_REFUND_PAYABLE',
         amount: plan.buyerRefund,
         transRef,
         nowIso,
       });
+      noteClaim();
       return;
     }
 
@@ -308,6 +337,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
       ref: sellerRef,
       existingCreatedAt: sellerLedger.get('createdAt'),
       orderId,
+      branchId: orderBranch,
       ...party,
       type: 'SELLER_PAYABLE',
       amount: 0,
@@ -319,6 +349,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
       ref: companyRef,
       existingCreatedAt: companyLedger.get('createdAt'),
       orderId,
+      branchId: orderBranch,
       ...party,
       type: 'COMPANY_REVENUE',
       amount: plan.companyRevenue,
@@ -331,6 +362,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
       ref: refundRef,
       existingCreatedAt: null,
       orderId,
+      branchId: orderBranch,
       ...party,
       type: 'BUYER_REFUND_PAYABLE',
       amount: plan.buyerRefund,
@@ -343,6 +375,7 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
         ref: returnRef,
         existingCreatedAt: null,
         orderId,
+        branchId: orderBranch,
         ...party,
         type: 'SELLER_RETURN_FEE_RECEIVABLE',
         amount: plan.sellerReturnFee,
@@ -350,15 +383,21 @@ export const resolveOrderClaim = onCall(callOptions, async (request) => {
         nowIso,
       });
     }
+    noteClaim();
   });
   return { orderId, outcome };
 });
 
 export const markReturnFeeSettled = onCall(callOptions, async (request) => {
   const uid = requireUid(request.auth?.uid);
-  if (!(await callerIsPurgeAdmin(uid, request.auth?.token))) {
-    throw new HttpsError('permission-denied', 'เฉพาะแอดมิน');
-  }
+  const hq = await callerIsPurgeAdmin(uid, request.auth?.token);
+  const caller = await getFirestore().collection(collectionNames.users).doc(uid).get();
+  const callerRoles = caller.get('roles');
+  const denial = headquartersFinanceDenial({
+    isHqAdmin: hq,
+    isBranchAdmin: Array.isArray(callerRoles) && callerRoles.includes('branch_admin'),
+  });
+  if (denial) throw new HttpsError('permission-denied', denial);
   const orderId = readOrderId(request.data);
   const method = request.data && typeof request.data === 'object'
     ? (request.data as { method?: unknown }).method
@@ -375,6 +414,7 @@ export const markReturnFeeSettled = onCall(callOptions, async (request) => {
     const book = await openReceiptBook(tx, db, Date.now(), [receiptDocId(orderId, 'SELLER_RETURN_DELIVERY')]);
     if (!order.exists) throw new HttpsError('not-found', 'ไม่พบออเดอร์');
     const data = order.data() ?? {};
+    const orderBranch = typeof data.branchId === 'string' && data.branchId ? data.branchId : null;
     const claim = readOrderClaim(data.claim);
     if (claim.status !== 'RESOLVED_RETURN' || claim.returnFeeStatus !== 'PENDING_SELLER_PAYMENT') {
       throw new HttpsError('failed-precondition', 'ออเดอร์นี้ไม่มีค่าส่งคืนที่รอรับชำระ');
@@ -385,7 +425,7 @@ export const markReturnFeeSettled = onCall(callOptions, async (request) => {
       updatedAt: nowIso,
     });
     if (ledger.exists) {
-      tx.update(returnRef, { status: 'SETTLED', settledVia: method, updatedAt: nowIso });
+      tx.update(returnRef, { status: 'SETTLED', settledVia: method, branchId: orderBranch, updatedAt: nowIso });
     }
     const returnReceipt = returnDeliveryReceiptDraft({
       orderId,
@@ -403,6 +443,7 @@ export const markReturnFeeSettled = onCall(callOptions, async (request) => {
       buyerRefundAmount: claim.buyerRefundAmount,
       returnDeliveryFee: claim.returnDeliveryFee,
       returnFeeStatus: method,
+      branchId: orderBranch,
       payoutEligibleAt: null,
       payoutBatchId: null,
       settledAt: null,

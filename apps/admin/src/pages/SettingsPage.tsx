@@ -87,6 +87,12 @@ export function SettingsPage() {
       setMessage('');
       return;
     }
+    const lineUrl = rules.platformContact.lineOaUrl.trim();
+    if (lineUrl && (!lineUrl.startsWith('https://') || lineUrl.length > 300)) {
+      setError('ลิงก์ LINE OA ต้องขึ้นต้นด้วย https:// และยาวไม่เกิน 300 ตัวอักษร');
+      setMessage('');
+      return;
+    }
     setBusy(true);
     setError('');
     setMessage('');
@@ -206,6 +212,27 @@ export function SettingsPage() {
         <label className="block text-sm font-semibold sm:col-span-2">
           ข้อความท้ายเอกสาร
           <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.receiptIssuer.footerNote} onChange={(event) => patch({ receiptIssuer: { ...rules.receiptIssuer, footerNote: event.target.value } })} />
+        </label>
+      </div>
+
+      <div className="grid gap-3 rounded-2xl bg-white p-4 shadow-sm sm:grid-cols-2">
+        <h2 className="font-bold sm:col-span-2">ช่องทางติดต่อแพลตฟอร์ม</h2>
+        <p className="text-sm text-stone-600 sm:col-span-2">เบอร์และ LINE นี้เป็นของบริษัท แอปมือถือใช้เปิดปุ่มโทรออกด่วนและเปิด LINE OA ไม่ใช่เบอร์ส่วนตัวของสมาชิก</p>
+        <label className="block text-sm font-semibold">
+          เบอร์โทร
+          <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.platformContact.phone} onChange={(event) => patch({ platformContact: { ...rules.platformContact, phone: event.target.value } })} />
+        </label>
+        <label className="block text-sm font-semibold">
+          LINE OA ID
+          <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.platformContact.lineOaId} onChange={(event) => patch({ platformContact: { ...rules.platformContact, lineOaId: event.target.value } })} placeholder="@local2hand" />
+        </label>
+        <label className="block text-sm font-semibold sm:col-span-2">
+          ลิงก์ LINE OA
+          <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.platformContact.lineOaUrl} onChange={(event) => patch({ platformContact: { ...rules.platformContact, lineOaUrl: event.target.value } })} placeholder="https://line.me/R/ti/p/@local2hand" />
+        </label>
+        <label className="block text-sm font-semibold sm:col-span-2">
+          เวลาทำการ
+          <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.platformContact.supportHours} onChange={(event) => patch({ platformContact: { ...rules.platformContact, supportHours: event.target.value } })} placeholder="ทุกวัน 09:00–18:00" />
         </label>
       </div>
 

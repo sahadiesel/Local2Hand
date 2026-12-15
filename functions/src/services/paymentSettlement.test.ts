@@ -33,6 +33,7 @@ describe('slip settlement', () => {
   it('marks the product SOLD and writes seller payable plus company revenue', () => {
     const result = settlementForVerifiedSlip({
       orderId: 'order-1',
+      branchId: 'hatyai',
       party: { buyerId: 'buyer', sellerId: 'seller' },
       facts: facts(),
       slip: slip(),
@@ -54,7 +55,9 @@ describe('slip settlement', () => {
     expect(result.plan.orderUpdate.status).toBe('PAID');
     expect(result.plan.sellerLedger.type).toBe('SELLER_PAYABLE');
     expect(result.plan.sellerLedger.amount).toBe(900);
+    expect(result.plan.sellerLedger.branchId).toBe('hatyai');
     expect(result.plan.companyLedger.type).toBe('COMPANY_REVENUE');
+    expect(result.plan.companyLedger.branchId).toBe('hatyai');
     expect(result.plan.companyLedger.amount).toBe(111);
     expect(result.plan.usedSlip.transRef).toBe('TX-PHASE3');
     expect(productReadyToSell({ status: 'RESERVED', reservedOrderId: 'order-1' }, 'order-1')).toBe(true);
@@ -64,6 +67,7 @@ describe('slip settlement', () => {
   it('does not build a SOLD update when the amount or the receiver is wrong', () => {
     const mismatch = settlementForVerifiedSlip({
       orderId: 'order-1',
+      branchId: 'hatyai',
       party: { buyerId: 'buyer', sellerId: 'seller' },
       facts: facts(),
       slip: slip({ amountThb: 1 }),
@@ -79,6 +83,7 @@ describe('slip settlement', () => {
 
     const otherShop = settlementForVerifiedSlip({
       orderId: 'order-1',
+      branchId: 'hatyai',
       party: { buyerId: 'buyer', sellerId: 'seller' },
       facts: facts(),
       slip: slip({ receiverRef: 'OTHER', receiverName: 'ร้านอื่น', receiverBlob: '{}' }),

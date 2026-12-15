@@ -2,23 +2,27 @@ import React, { useRef, useState } from 'react';
 import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
 import MapView, { Marker, type Region } from 'react-native-maps';
 import * as Location from 'expo-location';
-import { doc, setDoc } from 'firebase/firestore';
+import { doc, setDoc, updateDoc } from 'firebase/firestore';
 import {
+  collectionNames,
   emptyVerificationDocs,
   haversineKm,
   isGeoPoint,
-  isWithinServiceRadius,
+  OUTSIDE_BRANCH_SERVICE_MESSAGE,
+  resolveBranchForLocation,
   type BankAccount,
   type PrivateProfile,
 } from '@local2hand/shared';
 import { hasRole, useAuth } from '../auth/AuthContext';
 import { Field, Notice, PrimaryButton } from '../components/ui';
 import { requireDb } from '../firebase/client';
+import { useActiveBranches } from '../lib/branches';
 import { useBusinessRules } from '../lib/businessRules';
 import { colors, space } from '../theme';
 
 export function PrivateProfileScreen() {
   const rules = useBusinessRules();
+  const branches = useActiveBranches();
   const start = { lat: rules.hub.lat, lng: rules.hub.lng };
   const { user, profile, privateProfile, refresh } = useAuth();
   const mapRef = useRef<MapView | null>(null);
@@ -35,9 +39,12 @@ export function PrivateProfileScreen() {
   });
   const [busy, setBusy] = useState(false);
 
-  const hub = isGeoPoint(rules.hub) ? rules.hub : null;
-  const inside = Boolean(hub && typeof pin.lat === 'number' && typeof pin.lng === 'number' && isWithinServiceRadius(pin.lat, pin.lng, rules));
-  const km = hub && typeof pin.lat === 'number' && typeof pin.lng === 'number' ? haversineKm(pin, hub) : null;
+  const branchesReady = branches.length > 0;
+  const branch = branchesReady && typeof pin.lat === 'number' && typeof pin.lng === 'number'
+    ? resolveBranchForLocation(pin.lat, pin.lng, branches)
+    : null;
+  const inside = Boolean(branch);
+  const km = branch ? haversineKm(pin, branch.hubLocation) : null;
   const seller = hasRole(profile?.roles, 'seller');
   const region: Region = {
     latitude: pin.lat,
@@ -67,8 +74,12 @@ export function PrivateProfileScreen() {
       Alert.alert('ข้อมูลไม่ครบ', 'ใส่ชื่อ-นามสกุล เบอร์โทร และที่อยู่');
       return;
     }
-    if (!inside) {
-      Alert.alert('นอกพื้นที่ให้บริการ', `จุดนี้ห่างจากศูนย์กลางบริษัทเกิน ${rules.serviceRadiusKm} กม.`);
+    if (!branchesReady) {
+      Alert.alert('กำลังตรวจสอบพื้นที่', 'รอรายชื่อสาขาสักครู่แล้วลองอีกครั้ง');
+      return;
+    }
+    if (!branch) {
+      Alert.alert('พื้นที่นี้ยังไม่เปิดให้บริการ', OUTSIDE_BRANCH_SERVICE_MESSAGE);
       return;
     }
     if (seller && !bank.accountName.trim()) {
@@ -98,6 +109,7 @@ export function PrivateProfileScreen() {
         updatedAt: new Date().toISOString(),
       };
       await setDoc(doc(requireDb(), 'users', user.uid, 'private', 'profile'), payload);
+      await updateDoc(doc(requireDb(), collectionNames.users, user.uid), { branchId: branch.id });
       await refresh();
       Alert.alert('บันทึกแล้ว', 'ข้อมูลส่วนตัวอยู่เฉพาะที่คุณ แอดมิน และคนขับที่ได้รับมอบหมายเห็น');
     } catch (error) {
@@ -127,13 +139,14 @@ export function PrivateProfileScreen() {
       </MapView>
       <PrimaryButton label="ใช้ตำแหน่งปัจจุบัน" onPress={useCurrentLocation} />
       <Text style={styles.meta}>
-        {km === null ? 'ยังคำนวณระยะจากศูนย์กลางบริษัทไม่ได้' : `ห่างจากศูนย์กลางบริษัท ${km.toFixed(1)} กม. (รัศมี ${rules.serviceRadiusKm} กม.)`}
+        {!branchesReady
+          ? 'กำลังตรวจสอบพื้นที่ให้บริการ'
+          : branch && km !== null
+            ? `สาขา${branch.name} · ห่างจาก Hub ${km.toFixed(1)} กม. (รัศมี ${branch.serviceRadiusKm} กม.)`
+            : OUTSIDE_BRANCH_SERVICE_MESSAGE}
       </Text>
-      {inside ? (
-        <Notice tone="ok" text={`อยู่ในพื้นที่ให้บริการ (ไม่เกิน ${rules.serviceRadiusKm} กม.)`} />
-      ) : (
-        <Notice tone="danger" text={`อยู่นอกพื้นที่ให้บริการ หมุดนี้อยู่เกิน ${rules.serviceRadiusKm} กม. จากศูนย์กลางบริษัท`} />
-      )}
+      {branch ? <Notice tone="ok" text={`อยู่ในพื้นที่ให้บริการของสาขา${branch.name}`} /> : null}
+      {branchesReady && !branch ? <Notice tone="danger" text={OUTSIDE_BRANCH_SERVICE_MESSAGE} /> : null}
       {seller ? (
         <View style={styles.bank}>
           <Text style={styles.heading}>บัญชีรับเงิน / พร้อมเพย์</Text>

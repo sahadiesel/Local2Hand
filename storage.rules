@@ -81,6 +81,16 @@ service firebase.storage {
       return isSuperAdmin() || hasRole('admin');
     }
 
+    function ticketDoc(ticketId) {
+      return firestore.get(/databases/(default)/documents/support_tickets/$(ticketId));
+    }
+
+    function isTicketOwner(ticketId) {
+      return signedIn()
+        && firestore.exists(/databases/(default)/documents/support_tickets/$(ticketId))
+        && ticketDoc(ticketId).data.uid == request.auth.uid;
+    }
+
     function payoutBatchDoc(batchId) {
       return firestore.get(/databases/(default)/documents/payout_batches/$(batchId));
     }
@@ -131,6 +141,12 @@ service firebase.storage {
       allow update, delete: if false;
     }
 
+    match /support_attachments/{ticketId}/{fileName} {
+      allow read: if isAdminAccount() || isTicketOwner(ticketId);
+      allow create: if standardImage() && signedIn();
+      allow update, delete: if false;
+    }
+
     match /trip_proofs/{tripId}/{orderId}/{kind}/{fileName} {
       allow read: if isOperator() || isTripDriver(tripId) || isOrderParty(orderId);
       allow create: if standardImage()
@@ -149,7 +165,8 @@ service firebase.storage {
         && prefix != 'trip_proofs'
         && prefix != 'claim_evidence'
         && prefix != 'payout_slips'
-        && prefix != 'refund_slips';
+        && prefix != 'refund_slips'
+        && prefix != 'support_attachments';
       allow create, update: if signedIn()
         && prefix != 'kyc_docs'
         && prefix != 'order_slips'
@@ -158,6 +175,7 @@ service firebase.storage {
         && prefix != 'claim_evidence'
         && prefix != 'payout_slips'
         && prefix != 'refund_slips'
+        && prefix != 'support_attachments'
         && standardImage();
       allow delete: if signedIn()
         && prefix != 'kyc_docs'
@@ -166,7 +184,8 @@ service firebase.storage {
         && prefix != 'trip_proofs'
         && prefix != 'claim_evidence'
         && prefix != 'payout_slips'
-        && prefix != 'refund_slips';
+        && prefix != 'refund_slips'
+        && prefix != 'support_attachments';
     }
   }
 }

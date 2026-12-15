@@ -13,6 +13,7 @@ import {
 } from '@local2hand/shared';
 import { useAdminAuth } from '../auth';
 import { db, functions, storage } from '../firebase';
+import { BranchMark, useHqBranch } from '../hqBranch';
 import { baht } from '../lib/labels';
 
 type Tab = 'payout' | 'refund' | 'returnFee';
@@ -20,6 +21,7 @@ type Tab = 'payout' | 'refund' | 'returnFee';
 interface BatchRow {
   id: string;
   sellerId: string;
+  branchId: string | null;
   serviceDate: string;
   netAmount: number;
   status: string;
@@ -42,6 +44,7 @@ function readFacts(id: string, data: Record<string, unknown>): PayoutOrderFacts 
     orderId: id,
     buyerId: text(data.buyerId),
     sellerId: text(data.sellerId),
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     status: text(data.status),
     claimStatus: claim.status,
     itemPrice: money(data.itemPrice),
@@ -66,6 +69,7 @@ function readBatch(id: string, data: Record<string, unknown>): BatchRow | null {
   return {
     id,
     sellerId: data.sellerId,
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     serviceDate: text(data.serviceDate),
     netAmount: data.netAmount,
     status: text(data.status),
@@ -82,6 +86,8 @@ function messageOf(cause: unknown): string {
 
 export function FinancePage() {
   const { pricing } = useAdminAuth();
+  const { branches } = useHqBranch();
+  const [financeBranch, setFinanceBranch] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('payout');
   const [orders, setOrders] = useState<PayoutOrderFacts[]>([]);
   const [batches, setBatches] = useState<BatchRow[]>([]);
@@ -112,18 +118,28 @@ export function FinancePage() {
     };
   }, []);
 
-  const buckets = useMemo(() => walletBuckets(orders, now), [now, orders]);
-  const ready = orders.filter((order) => payoutAmount(order, now) !== null);
-  const waitingWindow = orders.filter((order) => (
+  const scopedOrders = useMemo(
+    () => (financeBranch ? orders.filter((order) => order.branchId === financeBranch) : orders),
+    [financeBranch, orders],
+  );
+  const buckets = useMemo(() => walletBuckets(scopedOrders, now), [now, scopedOrders]);
+  const ready = scopedOrders.filter((order) => payoutAmount(order, now) !== null);
+  const waitingWindow = scopedOrders.filter((order) => (
     order.status === 'DELIVERED'
     && order.claimStatus !== 'OPEN'
     && !order.payoutBatchId
     && !order.settledAt
     && payoutAmount(order, now) === null
   ));
-  const refunds = orders.filter((order) => buyerRefundDue(order) !== null);
-  const returnFees = orders.filter((order) => order.returnFeeStatus !== 'NONE');
-  const pendingBatches = batches.filter((batch) => batch.status === 'PENDING');
+  const refunds = scopedOrders.filter((order) => buyerRefundDue(order) !== null);
+  const returnFees = scopedOrders.filter((order) => order.returnFeeStatus !== 'NONE');
+  const pendingBatches = batches.filter((batch) => {
+    if (batch.status !== 'PENDING') return false;
+    if (!financeBranch) return true;
+    if (batch.branchId) return batch.branchId === financeBranch;
+    const related = orders.filter((order) => batch.orderIds.includes(order.orderId));
+    return related.length > 0 && related.every((order) => order.branchId === financeBranch);
+  });
 
   async function call<T>(name: string, payload: unknown): Promise<T> {
     if (!functions || !pricing) throw new Error('เฉพาะแอดมิน');
@@ -222,8 +238,21 @@ export function FinancePage() {
     <section className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold">การเงินและคิวโอนคืน (Finance & Payouts)</h1>
-        <p className="mt-1 text-sm text-stone-600">เงินพักแยกตามช่วง และคิวโอนหลังครบระยะเคลม</p>
+        <p className="mt-1 text-sm text-stone-600">เงินพักแยกตามช่วง และคิวโอนหลังครบระยะเคลม การรับเงินและการโอนอยู่ที่สำนักงานใหญ่</p>
       </div>
+      <label className="flex flex-wrap items-center gap-3 text-sm font-semibold">
+        ดูยอดตามสาขา
+        <select
+          className="rounded-xl border px-3 py-2"
+          value={financeBranch ?? ''}
+          onChange={(event) => setFinanceBranch(event.target.value || null)}
+        >
+          <option value="">รวมทุกสาขา</option>
+          {branches.map((branch) => (
+            <option key={branch.id} value={branch.id}>{branch.name}</option>
+          ))}
+        </select>
+      </label>
       {error ? <p className="rounded-xl bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
       {message ? <p className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-900">{message}</p> : null}
       {!pricing ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">พนักงานดูยอดได้ การโอนและการคืนเงินทำได้เฉพาะแอดมิน</p> : null}
@@ -247,7 +276,12 @@ export function FinancePage() {
           <div className="rounded-2xl bg-white p-4 shadow-sm">
             <h2 className="font-bold">ออเดอร์ที่พร้อมโอน ({ready.length})</h2>
             <ul className="mt-2 space-y-1 text-sm text-stone-700">
-              {ready.map((order) => <li key={order.orderId}>{order.orderId} · ผู้ขาย {order.sellerId} · {baht(payoutAmount(order, now) ?? 0)}</li>)}
+              {ready.map((order) => (
+                <li key={order.orderId} className="flex flex-wrap items-center gap-2">
+                  <BranchMark branchId={order.branchId} />
+                  <span>{order.orderId} · ผู้ขาย {order.sellerId} · {baht(payoutAmount(order, now) ?? 0)}</span>
+                </li>
+              ))}
               {ready.length === 0 ? <li>ยังไม่มีออเดอร์ที่พ้น 24 ชั่วโมง</li> : null}
             </ul>
             <button type="button" disabled={!pricing || busy || ready.length === 0} onClick={() => void createBatches()} className="mt-3 rounded-xl bg-pine px-4 py-2 text-sm font-bold text-white disabled:opacity-50">
@@ -273,7 +307,11 @@ export function FinancePage() {
           {refunds.map((order) => (
             <div key={order.orderId} className="rounded-2xl bg-white p-4 shadow-sm">
               <p className="font-bold">{order.orderId}</p>
-              <p className="text-sm text-stone-600">{order.status} · {order.claimStatus} · คืน {baht(buyerRefundDue(order) ?? 0)}</p>
+              <p className="mt-1"><BranchMark branchId={order.branchId} /></p>
+              <p className="text-sm text-stone-600">
+                {order.status === 'CANCELLED_BY_BUYER' ? 'ผู้ซื้อยกเลิกก่อนรถรับ' : `${order.status} · ${order.claimStatus}`}
+                {' '}· คืน {baht(buyerRefundDue(order) ?? 0)}
+              </p>
               <label className="mt-3 block text-sm font-semibold">
                 สลิปคืนเงิน (รูปไม่เกิน 1 MB)
                 <input type="file" accept="image/*" disabled={!pricing || busy} className="mt-1 block" onChange={(event) => {
@@ -292,6 +330,7 @@ export function FinancePage() {
           {returnFees.map((order) => (
             <div key={order.orderId} className="rounded-2xl bg-white p-4 shadow-sm">
               <p className="font-bold">{order.orderId}</p>
+              <p className="mt-1"><BranchMark branchId={order.branchId} /></p>
               <p className="text-sm text-stone-600">{baht(order.returnDeliveryFee ?? 0)} · {order.returnFeeStatus}</p>
               {order.returnFeeStatus === 'PENDING_SELLER_PAYMENT' ? (
                 <div className="mt-3 flex gap-2">
@@ -353,6 +392,7 @@ function BatchCard({ batch, busy, enabled, onSlip }: {
   return (
     <div className="rounded-2xl bg-white p-4 shadow-sm">
       <p className="font-bold">ชุด {batch.id}</p>
+      <p className="mt-1"><BranchMark branchId={batch.branchId} /></p>
       <p className="text-sm text-stone-600">{batch.serviceDate} · ผู้ขาย {batch.sellerId} · {baht(batch.netAmount)} · {batch.orderIds.length} ออเดอร์</p>
       {qr ? <img src={qr} alt="PromptPay QR ล็อกยอดสุทธิ" className="mt-3 h-44 w-44" /> : <p className="mt-3 text-sm text-stone-500">ไม่มี QR เพราะผู้ขายยังไม่ใส่ PromptPay โอนตามยอดสุทธิได้</p>}
       <label className="mt-3 block text-sm font-semibold">

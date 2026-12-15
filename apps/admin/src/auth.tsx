@@ -13,9 +13,9 @@ import {
   type VerificationStatus,
 } from '@local2hand/shared';
 import { auth, db, isFirebaseConfigured } from './firebase';
-import { canEditRates, canEnterAdmin } from './lib/access';
+import { branchScopeId, canEditRates, canEnterAdmin } from './lib/access';
 
-const ROLES: readonly UserRole[] = ['buyer', 'seller', 'driver', 'staff', 'admin'];
+const ROLES: readonly UserRole[] = ['buyer', 'seller', 'driver', 'staff', 'admin', 'branch_admin'];
 const STATUSES: readonly VerificationStatus[] = ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED'];
 
 type AdminAuth = {
@@ -25,6 +25,8 @@ type AdminAuth = {
   profile: UserPublicProfile | null;
   allowed: boolean;
   pricing: boolean;
+  /** Null is company-wide. A branch id locks lists to that branch. */
+  branchScope: string | null;
   signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
 };
@@ -60,6 +62,8 @@ function readProfile(data: Record<string, unknown>): UserPublicProfile {
       : null,
     verificationReviewedAt: typeof data.verificationReviewedAt === 'string' ? data.verificationReviewedAt : null,
     verificationHistory: history,
+    assignedBranchId: typeof data.assignedBranchId === 'string' ? data.assignedBranchId : null,
+    branchId: typeof data.branchId === 'string' ? data.branchId : null,
     createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
   };
 }
@@ -99,13 +103,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     profile,
     allowed: user ? canEnterAdmin(user.email, profile?.roles) : false,
     pricing: user ? canEditRates(user.email, profile?.roles) : false,
+    branchScope: user ? branchScopeId(user.email, profile?.roles, profile?.assignedBranchId) : null,
     async signIn(email: string, password: string) {
       if (!auth) throw new Error('ยังไม่ได้ตั้งค่า Firebase ใน apps/admin/.env');
       const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
       const nextProfile = await loadProfile(credential.user.uid);
       if (!canEnterAdmin(credential.user.email, nextProfile?.roles)) {
         await firebaseSignOut(auth);
-        throw new Error('บัญชีนี้ไม่มีสิทธิ์แอดมินหรือพนักงาน');
+        throw new Error('บัญชีนี้ไม่มีสิทธิ์แอดมิน พนักงาน หรือแอดมินสาขา');
       }
       setProfile(nextProfile);
     },

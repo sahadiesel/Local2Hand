@@ -6,11 +6,13 @@ import {
   collectionNames,
   emptyOrderClaim,
   inspectText,
-  isWithinServiceRadius,
+  checkoutBranchDecision,
   parseBusinessRules,
+  readBranchLocator,
   privateProfilePath,
   quoteOrder,
   readPrivateProfile,
+  type BranchLocator,
   type BusinessRules,
   type GeoPoint,
   type ItemSize,
@@ -48,6 +50,7 @@ interface CatalogItem {
   size: ItemSize;
   photoUrl: string | null;
   status: string;
+  branchId: string | null;
   reservedUntil: unknown;
   reservedOrderId: string | null;
 }
@@ -79,12 +82,13 @@ function readCatalogItem(data: DocumentData | undefined): CatalogItem | null {
     size: data.size,
     photoUrl: typeof first === 'string' && /^https:\/\//.test(first) ? first : null,
     status: typeof data.status === 'string' ? data.status : '',
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     reservedUntil: data.reservedUntil,
     reservedOrderId: typeof data.reservedOrderId === 'string' ? data.reservedOrderId : null,
   };
 }
 
-function requirePin(data: unknown, rules: BusinessRules, who: 'buyer' | 'seller'): GeoPoint {
+function requirePin(data: unknown, who: 'buyer' | 'seller'): GeoPoint {
   const profile = readPrivateProfile(data);
   if (!profile.location) {
     throw new HttpsError(
@@ -92,13 +96,32 @@ function requirePin(data: unknown, rules: BusinessRules, who: 'buyer' | 'seller'
       who === 'buyer' ? 'บันทึกพิกัดในข้อมูลส่วนตัวก่อนสั่งซื้อ' : 'ผู้ขายยังไม่ได้ปักหมุดในพื้นที่ให้บริการ',
     );
   }
-  if (!isWithinServiceRadius(profile.location.lat, profile.location.lng, rules)) {
-    throw new HttpsError(
-      'failed-precondition',
-      who === 'buyer' ? 'พิกัดของคุณอยู่นอกรัศมีให้บริการ' : 'สินค้าอยู่นอกรัศมีให้บริการ',
-    );
-  }
   return { lat: profile.location.lat, lng: profile.location.lng };
+}
+
+function readBranches(docs: readonly { id: string; data: () => DocumentData | undefined }[]): BranchLocator[] {
+  return docs.flatMap((item) => {
+    const branch = readBranchLocator(item.id, item.data());
+    return branch ? [branch] : [];
+  });
+}
+
+function requireSameBranch(input: {
+  productBranchId: string | null;
+  buyer: GeoPoint;
+  seller: GeoPoint;
+  branches: readonly BranchLocator[];
+}): string {
+  const decision = checkoutBranchDecision({
+    productBranchId: input.productBranchId,
+    buyerLat: input.buyer.lat,
+    buyerLng: input.buyer.lng,
+    sellerLat: input.seller.lat,
+    sellerLng: input.seller.lng,
+    branches: input.branches,
+  });
+  if (!decision.ok) throw new HttpsError('failed-precondition', decision.message);
+  return decision.branchId;
 }
 
 function samePoint(left: GeoPoint, right: GeoPoint): boolean {
@@ -210,8 +233,10 @@ export const previewOrderQuote = onCall(callOptions, async (request) => {
   if (lock === 'UNAVAILABLE') throw new HttpsError('failed-precondition', 'สินค้านี้ยังไม่เปิดขาย');
 
   const rules = await loadRules(db);
-  const buyerPin = requirePin((await db.doc(privateProfilePath(uid)).get()).data(), rules, 'buyer');
-  const sellerPin = requirePin((await db.doc(privateProfilePath(product.sellerId)).get()).data(), rules, 'seller');
+  const branches = readBranches((await db.collection(collectionNames.branches).get()).docs);
+  const buyerPin = requirePin((await db.doc(privateProfilePath(uid)).get()).data(), 'buyer');
+  const sellerPin = requirePin((await db.doc(privateProfilePath(product.sellerId)).get()).data(), 'seller');
+  requireSameBranch({ productBranchId: product.branchId, buyer: buyerPin, seller: sellerPin, branches });
   const { distance, quote } = await drivingQuote({
     origin: sellerPin,
     destination: buyerPin,
@@ -260,10 +285,17 @@ export const createOrderAndReserve = onCall(callOptions, async (request) => {
   if (previewLock === 'UNAVAILABLE') throw new HttpsError('failed-precondition', 'สินค้านี้ยังไม่เปิดขาย');
 
   const rules = await loadRules(db);
+  const branches = readBranches((await db.collection(collectionNames.branches).get()).docs);
   const buyerRef = db.doc(privateProfilePath(uid));
   const sellerRef = db.doc(privateProfilePath(previewItem.sellerId));
-  const buyerPin = requirePin((await buyerRef.get()).data(), rules, 'buyer');
-  const sellerPin = requirePin((await sellerRef.get()).data(), rules, 'seller');
+  const buyerPin = requirePin((await buyerRef.get()).data(), 'buyer');
+  const sellerPin = requirePin((await sellerRef.get()).data(), 'seller');
+  const branchId = requireSameBranch({
+    productBranchId: previewItem.branchId,
+    buyer: buyerPin,
+    seller: sellerPin,
+    branches,
+  });
   const priced = await drivingQuote({
     origin: sellerPin,
     destination: buyerPin,
@@ -278,6 +310,7 @@ export const createOrderAndReserve = onCall(callOptions, async (request) => {
     const buyerSnap = await tx.get(buyerRef);
     const sellerSnap = await tx.get(sellerRef);
     const rulesSnap = await tx.get(db.doc(businessRulesPath()));
+    const branchSnap = await tx.get(db.collection(collectionNames.branches));
     const product = readCatalogItem(productSnap.data());
     if (!productSnap.exists || !product) throw new HttpsError('not-found', 'ไม่พบสินค้า');
     if (product.sellerId !== previewItem.sellerId) {
@@ -301,8 +334,8 @@ export const createOrderAndReserve = onCall(callOptions, async (request) => {
     if (lock === 'UNAVAILABLE') throw new HttpsError('failed-precondition', 'สินค้านี้ยังไม่เปิดขาย');
 
     const committedRules = parseBusinessRules(rulesSnap.exists ? rulesSnap.data() : undefined);
-    const buyerNow = requirePin(buyerSnap.data(), committedRules, 'buyer');
-    const sellerNow = requirePin(sellerSnap.data(), committedRules, 'seller');
+    const buyerNow = requirePin(buyerSnap.data(), 'buyer');
+    const sellerNow = requirePin(sellerSnap.data(), 'seller');
     if (!samePoint(buyerNow, buyerPin) || !samePoint(sellerNow, sellerPin)) {
       throw new HttpsError('failed-precondition', 'พิกัดเปลี่ยนระหว่างคำนวณค่าส่ง ลองสั่งซื้ออีกครั้ง');
     }
@@ -314,6 +347,15 @@ export const createOrderAndReserve = onCall(callOptions, async (request) => {
       throw new HttpsError('failed-precondition', 'คำนวณราคาไม่สำเร็จ');
     }
     if (quote.sellerNet < 0) throw new HttpsError('failed-precondition', 'ราคาสินค้าต่ำกว่าค่าคอมขั้นต่ำ');
+    const committedBranchId = requireSameBranch({
+      productBranchId: product.branchId,
+      buyer: buyerNow,
+      seller: sellerNow,
+      branches: readBranches(branchSnap.docs),
+    });
+    if (committedBranchId !== branchId) {
+      throw new HttpsError('failed-precondition', 'สาขาเปลี่ยนระหว่างคำนวณค่าส่ง ลองสั่งซื้ออีกครั้ง');
+    }
 
     const nowIso = new Date(nowMs).toISOString();
     const reservedUntil = reservationDeadlineIso(nowMs);
@@ -325,6 +367,7 @@ export const createOrderAndReserve = onCall(callOptions, async (request) => {
     }
 
     const body = {
+      branchId,
       productId,
       productTitle: product.title,
       productPhotoUrl: product.photoUrl,

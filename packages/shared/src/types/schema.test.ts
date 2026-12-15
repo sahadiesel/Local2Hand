@@ -3,6 +3,8 @@ import {
   CORE_COLLECTION_PATHS,
   businessRulesPath,
   deliveryOtpPath,
+  supportTicketPath,
+  branchPath,
   receiptDocId,
   isGeoPoint,
   mergeSelfServiceRoles,
@@ -12,7 +14,7 @@ import {
 } from './schema';
 
 describe('firestore schema paths', () => {
-  it('lists the twelve paths from ARCHITECTURE.md', () => {
+  it('lists the seventeen paths from ARCHITECTURE.md', () => {
     expect(CORE_COLLECTION_PATHS).toEqual([
       'users/{uid}',
       'users/{uid}/private/profile',
@@ -26,8 +28,15 @@ describe('firestore schema paths', () => {
       'receipts/{receiptId}',
       'kshop_reconciliations/{day}',
       'app_config/business_rules',
+      'support_tickets/{ticketId}',
+      'reviews/{reviewId}',
+      'branches/{branchId}',
+      'monthly_expenses/{expenseId}',
+      'system_backups/{backupId}',
     ]);
     expect(businessRulesPath()).toBe('app_config/business_rules');
+    expect(supportTicketPath('ticket_01')).toBe('support_tickets/ticket_01');
+    expect(branchPath('hatyai')).toBe('branches/hatyai');
   });
 
   it('builds private profile, question, and delivery OTP paths', () => {
@@ -53,5 +62,6 @@ describe('firestore schema paths', () => {
     expect(mergeSelfServiceRoles(['staff', 'buyer'], false, true)).toEqual(['staff', 'seller']);
     expect(mergeSelfServiceRoles(['buyer'], true, false)).toEqual(['buyer']);
     expect(mergeSelfServiceRoles(['admin', 'driver'], false, false)).toEqual(['admin', 'driver']);
+    expect(mergeSelfServiceRoles(['branch_admin', 'buyer'], false, true)).toEqual(['branch_admin', 'seller']);
   });
 });

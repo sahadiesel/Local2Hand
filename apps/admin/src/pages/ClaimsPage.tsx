@@ -16,6 +16,7 @@ import {
 } from '@local2hand/shared';
 import { useAdminAuth } from '../auth';
 import { db, functions } from '../firebase';
+import { BranchMark, useHqBranch, useOperationalBranch } from '../hqBranch';
 import { baht } from '../lib/labels';
 
 type Outcome = 'RESOLVED_REJECTED' | 'RESOLVED_DISCOUNT' | 'RESOLVED_RETURN';
@@ -31,6 +32,7 @@ interface ClaimOrder {
   distanceKm: number;
   size: ItemSize;
   status: string;
+  branchId: string | null;
   deliveryTripId: string | null;
   claim: OrderClaim;
 }
@@ -55,6 +57,7 @@ function readClaimOrder(id: string, data: Record<string, unknown>): ClaimOrder |
     distanceKm: typeof data.routeDistanceKm === 'number' ? data.routeDistanceKm : 0,
     size: data.size === 'M' || data.size === 'L' ? data.size : 'S',
     status: typeof data.status === 'string' ? data.status : '',
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     deliveryTripId: typeof data.deliveryTripId === 'string' ? data.deliveryTripId : null,
     claim: readOrderClaim(data.claim),
   };
@@ -66,7 +69,10 @@ function callableMessage(cause: unknown): string {
 }
 
 export function ClaimsPage() {
-  const { pricing } = useAdminAuth();
+  const { pricing, branchScope } = useAdminAuth();
+  const operational = useOperationalBranch();
+  const { branchName } = useHqBranch();
+  const canResolve = pricing || Boolean(branchScope);
   const [rules, setRules] = useState<BusinessRules>(fallbackRules);
   const [disputed, setDisputed] = useState<ClaimOrder[]>([]);
   const [returnFees, setReturnFees] = useState<ClaimOrder[]>([]);
@@ -90,7 +96,18 @@ export function ClaimsPage() {
   }, []);
 
   useEffect(() => {
-    if (!db) return undefined;
+    if (!db || operational === '') return undefined;
+    if (operational) {
+      const scoped = query(collection(db, collectionNames.orders), where('branchId', '==', operational));
+      return onSnapshot(scoped, (snap) => {
+        const rows = snap.docs.flatMap((item) => {
+          const row = readClaimOrder(item.id, item.data());
+          return row ? [row] : [];
+        });
+        setDisputed(rows.filter((row) => row.status === 'DISPUTED'));
+        setReturnFees(rows.filter((row) => row.claim.returnFeeStatus === 'PENDING_SELLER_PAYMENT'));
+      }, (cause) => setError(callableMessage(cause)));
+    }
     const openQuery = query(collection(db, collectionNames.orders), where('status', '==', 'DISPUTED'));
     const feeQuery = query(collection(db, collectionNames.orders), where('claim.returnFeeStatus', '==', 'PENDING_SELLER_PAYMENT'));
     const stopOpen = onSnapshot(openQuery, (snap) => {
@@ -109,7 +126,7 @@ export function ClaimsPage() {
       stopOpen();
       stopFees();
     };
-  }, []);
+  }, [operational]);
 
   const selected = disputed.find((order) => order.id === selectedId) ?? null;
 
@@ -167,7 +184,7 @@ export function ClaimsPage() {
   }, [outcome, refundDelivery, rules, selected]);
 
   async function resolve() {
-    if (!functions || !selected || !pricing) return;
+    if (!functions || !selected || !canResolve) return;
     setBusy(true);
     setError('');
     setMessage('');
@@ -218,7 +235,9 @@ export function ClaimsPage() {
       </div>
       {error ? <p className="rounded-xl bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
       {message ? <p className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-900">{message}</p> : null}
-      {!pricing ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">พนักงานดูเคสได้ การตัดสินทำได้เฉพาะแอดมิน</p> : null}
+      {operational === '' ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">บัญชียังไม่ได้ผูกสาขา</p> : null}
+      {!canResolve ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">พนักงานดูเคสได้ การตัดสินทำได้เฉพาะแอดมิน</p> : null}
+      {operational ? <p className="text-sm text-stone-600">ประวัติเคลมในสาขา {branchName(operational)}</p> : null}
 
       <div className="grid gap-3">
         {disputed.length === 0 ? <p className="text-sm text-stone-600">ไม่มีเคสที่กำลังเคลม</p> : null}
@@ -230,6 +249,7 @@ export function ClaimsPage() {
             className={`rounded-2xl bg-white p-4 text-left shadow-sm ${selectedId === order.id ? 'ring-2 ring-pine' : ''}`}
           >
             <span className="font-bold">{order.productTitle}</span>
+            <span className="ml-2"><BranchMark branchId={order.branchId} /></span>
             <span className="ml-2 rounded-full bg-amber-100 px-2 py-1 text-xs font-bold text-amber-900">เงินผู้ขายถูกระงับอยู่</span>
             <span className="mt-1 block text-sm text-stone-600">{order.claim.reason ?? 'ไม่มีเหตุผล'} · ราคา {baht(order.itemPrice)}</span>
           </button>
@@ -275,7 +295,7 @@ export function ClaimsPage() {
             originalDelivery={selected.deliveryFee}
           />
 
-          <button type="button" disabled={!pricing || busy} onClick={() => void resolve()} className="rounded-xl bg-pine px-5 py-3 font-bold text-white disabled:opacity-50">
+          <button type="button" disabled={!canResolve || busy} onClick={() => void resolve()} className="rounded-xl bg-pine px-5 py-3 font-bold text-white disabled:opacity-50">
             {busy ? 'กำลังบันทึก…' : 'บันทึกการตัดสิน'}
           </button>
         </div>
@@ -287,6 +307,7 @@ export function ClaimsPage() {
         {returnFees.map((order) => (
           <div key={order.id} className="rounded-2xl bg-white p-4 shadow-sm">
             <p className="font-bold">{order.productTitle}</p>
+            <p className="mt-1"><BranchMark branchId={order.branchId} /></p>
             <p className="text-sm text-stone-600">ค่าส่งกลับ {baht(order.claim.returnDeliveryFee ?? 0)}</p>
             <div className="mt-3 flex flex-wrap gap-2">
               <button type="button" disabled={!pricing || busy} onClick={() => void settleFee(order.id, 'PAID')} className="rounded-xl bg-pine px-4 py-2 text-sm font-bold text-white disabled:opacity-50">รับเงินแล้ว</button>

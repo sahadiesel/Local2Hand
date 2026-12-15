@@ -4,6 +4,7 @@ import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
+import { isHqAdmin } from '@local2hand/shared';
 import { Notice, PrimaryButton } from '../components/ui';
 import { useAuth } from '../auth/AuthContext';
 import { callableMessage, functions, requireDb } from '../firebase/client';
@@ -19,6 +20,7 @@ interface StopView {
 
 interface TripView {
   id: string;
+  branchId: string | null;
   tripDate: string;
   vehiclePlate: string;
   status: string;
@@ -43,6 +45,7 @@ function readTrip(id: string, data: Record<string, unknown>): TripView | null {
     : [];
   return {
     id,
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     tripDate: typeof data.tripDate === 'string' ? data.tripDate : '',
     vehiclePlate: typeof data.vehiclePlate === 'string' ? data.vehiclePlate : '',
     status: typeof data.status === 'string' ? data.status : '',
@@ -52,7 +55,9 @@ function readTrip(id: string, data: Record<string, unknown>): TripView | null {
 
 export function DriverTripsScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<DriverStackParamList>>();
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
+  const homeBranch = profile?.assignedBranchId ?? null;
+  const rehearsal = isHqAdmin({ email: user?.email, roles: profile?.roles });
   const [trips, setTrips] = useState<TripView[]>([]);
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -65,13 +70,14 @@ export function DriverTripsScreen() {
         setTrips(snap.docs.flatMap((item) => {
           const row = readTrip(item.id, item.data());
           if (!row || (row.status !== 'PLANNED' && row.status !== 'IN_PROGRESS')) return [];
+          if (!rehearsal && row.branchId !== homeBranch) return [];
           return [row];
         }).sort((left, right) => left.tripDate.localeCompare(right.tripDate)));
       },
       (cause) => setError(callableMessage(cause)),
     );
     return () => stop();
-  }, [user]);
+  }, [user, homeBranch, rehearsal]);
 
   async function startTrip(tripId: string) {
     if (!functions) return;

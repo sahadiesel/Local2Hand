@@ -46,6 +46,7 @@ export interface PaidSettlement {
  */
 export function settlementForVerifiedSlip(input: {
   orderId: string;
+  branchId: string | null;
   party: { buyerId: string; sellerId: string };
   facts: OrderPaymentFacts;
   slip: SlipFacts;
@@ -102,6 +103,7 @@ export function settlementForVerifiedSlip(input: {
       sellerLedgerId: `${input.orderId}__seller_payable`,
       sellerLedger: {
         orderId: input.orderId,
+        branchId: input.branchId,
         buyerId: input.party.buyerId,
         sellerId: input.party.sellerId,
         type: 'SELLER_PAYABLE',
@@ -114,6 +116,7 @@ export function settlementForVerifiedSlip(input: {
       companyLedgerId: `${input.orderId}__company_revenue`,
       companyLedger: {
         orderId: input.orderId,
+        branchId: input.branchId,
         buyerId: input.party.buyerId,
         sellerId: input.party.sellerId,
         type: 'COMPANY_REVENUE',

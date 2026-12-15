@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Alert, Image, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
-import { collection, doc, setDoc } from 'firebase/firestore';
+import { collection, doc, setDoc, updateDoc } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   calcCommission,
@@ -11,7 +11,8 @@ import {
   inspectDisplayName,
   inspectText,
   isGeoPoint,
-  isWithinServiceRadius,
+  OUTSIDE_BRANCH_SERVICE_MESSAGE,
+  resolveBranchForLocation,
   STANDARD_IMAGE_MAX_BYTES,
   type ItemCondition,
   type ItemSize,
@@ -23,11 +24,13 @@ import { requireDb, storage } from '../firebase/client';
 import { describeArea } from '../lib/area';
 import { compressImageToLimit } from '../lib/images';
 import { CONDITION_LABEL, PRODUCT_CATEGORIES, SIZE_LABEL, baht } from '../lib/catalog';
+import { useActiveBranches } from '../lib/branches';
 import { useBusinessRules } from '../lib/businessRules';
 import { colors, space } from '../theme';
 
 export function SellScreen() {
   const rules = useBusinessRules();
+  const branches = useActiveBranches();
   const { user, profile, privateProfile } = useAuth();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -48,8 +51,8 @@ export function SellScreen() {
 
   const savedPin = privateProfile?.location;
   const pin = isGeoPoint(savedPin) ? savedPin : null;
-  const hubOk = isGeoPoint(rules.hub);
-  const locationOk = Boolean(pin && hubOk && isWithinServiceRadius(pin.lat, pin.lng, rules));
+  const branchesReady = branches.length > 0;
+  const branch = pin && branchesReady ? resolveBranchForLocation(pin.lat, pin.lng, branches) : null;
   const textWarning = [title, description].map(inspectText).find((item) => !item.allowed);
 
   async function addPhotos(fromCamera: boolean) {
@@ -83,8 +86,12 @@ export function SellScreen() {
       Alert.alert('ยังไม่ใช่ผู้ขาย', 'เปิดบทบาทผู้ขายในแท็บโปรไฟล์ก่อน');
       return;
     }
-    if (!pin || !locationOk) {
-      Alert.alert('ยังไม่มีจุดรับของ', `บันทึกพิกัดในโปรไฟล์ส่วนตัว และต้องอยู่ในรัศมี ${rules.serviceRadiusKm} กม.`);
+    if (!branchesReady) {
+      Alert.alert('กำลังตรวจสอบพื้นที่', 'รอรายชื่อสาขาสักครู่แล้วลองอีกครั้ง');
+      return;
+    }
+    if (!pin || !branch) {
+      Alert.alert('พื้นที่นี้ยังไม่เปิดให้บริการ', pin ? OUTSIDE_BRANCH_SERVICE_MESSAGE : 'บันทึกพิกัดรับของในโปรไฟล์ส่วนตัวก่อน');
       return;
     }
     if (title.trim().length < 2 || description.trim().length < 10) {
@@ -108,6 +115,7 @@ export function SellScreen() {
 
     setBusy(true);
     try {
+      await updateDoc(doc(requireDb(), collectionNames.users, user.uid), { branchId: branch.id });
       const approxAreaText = await describeArea(pin.lat, pin.lng);
       const approxGeoHash = encodeGeohash(pin.lat, pin.lng, 6);
       const productRef = doc(collection(requireDb(), collectionNames.products));
@@ -136,6 +144,7 @@ export function SellScreen() {
         reservedOrderId: null,
         reservedUntil: null,
         imagesPurgedAt: null,
+        branchId: branch.id,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -165,9 +174,9 @@ export function SellScreen() {
       {!hasRole(profile?.roles, 'seller') ? (
         <Notice tone="warn" text="เปิดบทบาทผู้ขายในแท็บโปรไฟล์ก่อนลงประกาศ" />
       ) : null}
-      {!locationOk ? (
-        <Notice tone="warn" text={`ตั้งพิกัดรับของในโปรไฟล์ส่วนตัวก่อน พิกัดต้องอยู่ในรัศมี ${rules.serviceRadiusKm} กม.`} />
-      ) : null}
+      {branch ? <Notice tone="ok" text={`สินค้านี้จะอยู่ในสาขา${branch.name}`} /> : null}
+      {!pin ? <Notice tone="warn" text="ตั้งพิกัดรับของในโปรไฟล์ส่วนตัวก่อน" /> : null}
+      {pin && branchesReady && !branch ? <Notice tone="warn" text={OUTSIDE_BRANCH_SERVICE_MESSAGE} /> : null}
       <Text style={styles.heading}>รูปสินค้า 2–5 รูป</Text>
       <Text style={styles.hint}>แต่ละรูปไม่เกิน 500 KB ระบบจะย่อความกว้างไม่เกิน 1,280 พิกเซลให้อัตโนมัติ</Text>
       <View style={styles.row}>

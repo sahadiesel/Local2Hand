@@ -32,6 +32,18 @@ service cloud.firestore {
       return isSuperAdmin() || hasRole('admin');
     }
 
+    // Headquarters admin. Staff and branch_admin are not headquarters.
+    function isHqAdmin() {
+      return isAdmin();
+    }
+
+    // Fast path: custom claims written by assignUserBranchRole.
+    function isBranchAdminFor(branchId) {
+      return signedIn()
+        && request.auth.token.branch_admin == true
+        && request.auth.token.assignedBranchId == branchId;
+    }
+
     // Staff can moderate people and products. Pricing stays with admin.
     function isOperator() {
       return isAdmin() || hasRole('staff');
@@ -50,8 +62,8 @@ service cloud.firestore {
     function knownRoles(roles) {
       return roles is list
         && roles.size() > 0
-        && roles.size() <= 5
-        && roles.hasOnly(['buyer', 'seller', 'driver', 'staff', 'admin']);
+        && roles.size() <= 6
+        && roles.hasOnly(['buyer', 'seller', 'driver', 'staff', 'admin', 'branch_admin']);
     }
 
     function selfServiceRoles(roles) {
@@ -67,7 +79,40 @@ service cloud.firestore {
       return knownRoles(request.resource.data.roles)
         && keptPrivileged('admin')
         && keptPrivileged('staff')
-        && keptPrivileged('driver');
+        && keptPrivileged('driver')
+        && keptPrivileged('branch_admin');
+    }
+
+    function privilegedAssignmentUntouched() {
+      return request.resource.data.get('assignedBranchId', null) == resource.data.get('assignedBranchId', null)
+        && resource.data.get('roles', []).hasAny(['branch_admin'])
+          == request.resource.data.get('roles', []).hasAny(['branch_admin']);
+    }
+
+    function branchIdUntouched() {
+      return request.resource.data.get('branchId', null) == resource.data.get('branchId', null);
+    }
+
+    function activeBranchId(value) {
+      return value is string
+        && value.matches('^[a-z][a-z0-9-]{1,40}$')
+        && exists(/databases/$(database)/documents/branches/$(value))
+        && get(/databases/$(database)/documents/branches/$(value)).data.isActive == true;
+    }
+
+    function ownerBranchIdOk() {
+      return branchIdUntouched() || activeBranchId(request.resource.data.branchId);
+    }
+
+    function newUserBranchClear() {
+      return request.resource.data.get('assignedBranchId', null) == null
+        && request.resource.data.get('branchId', null) == null
+        && !request.resource.data.get('roles', []).hasAny(['branch_admin'])
+        && !request.resource.data.keys().hasAny(['sellerStats']);
+    }
+
+    function sellerStatsUntouched() {
+      return request.resource.data.get('sellerStats', null) == resource.data.get('sellerStats', null);
     }
 
     function ownerVerificationOk() {
@@ -94,19 +139,32 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow read: if signedIn();
-      allow create: if isOperator()
-        || (isOwner(uid) && selfServiceRoles(request.resource.data.roles) && ownerCreateVerification());
-      allow update: if isOperator()
-        || (isOwner(uid) && ownerRolesOk() && ownerVerificationOk());
+      allow read: if isOperator()
+        || isOwner(uid)
+        || (signedIn() && request.auth.token.branch_admin != true)
+        || isBranchAdminFor(resource.data.branchId)
+        || (isBranchAdminFor(resource.data.assignedBranchId));
+      allow create: if newUserBranchClear() && (
+        isOperator()
+        || (isOwner(uid) && selfServiceRoles(request.resource.data.roles) && ownerCreateVerification())
+      );
+      allow update: if sellerStatsUntouched() && privilegedAssignmentUntouched() && (
+        (isOperator() && branchIdUntouched())
+        || (isBranchAdminFor(resource.data.branchId) && branchIdUntouched() && request.resource.data.roles == resource.data.roles)
+        || (isOwner(uid) && ownerRolesOk() && ownerVerificationOk() && ownerBranchIdOk())
+      );
       allow delete: if isAdmin();
 
       // STRICT: buyers and sellers cannot read another person's private profile.
       match /private/profile {
-        allow read: if isOwner(uid) || isOperator() || isAssignedDriver();
+        allow read: if isOwner(uid) || isOperator() || isAssignedDriver()
+          || isBranchAdminFor(get(/databases/$(database)/documents/users/$(uid)).data.branchId);
         allow create: if isOperator()
           || (isOwner(uid) && request.resource.data.get('activeDriverIds', []).size() == 0);
         allow update: if isOperator()
+          || (isBranchAdminFor(get(/databases/$(database)/documents/users/$(uid)).data.branchId)
+            && request.resource.data.get('activeDriverIds', [])
+              == resource.data.get('activeDriverIds', []))
           || (isOwner(uid)
             && request.resource.data.get('activeDriverIds', [])
               == resource.data.get('activeDriverIds', []));
@@ -151,6 +209,7 @@ service cloud.firestore {
       allow read: if signedIn() && (
         resource.data.status == 'ACTIVE'
         || isOperator()
+        || isBranchAdminFor(resource.data.branchId)
         || resource.data.sellerId == request.auth.uid
       );
       allow create: if signedIn()
@@ -160,11 +219,15 @@ service cloud.firestore {
         && productIsPublic(request.resource.data)
         && clientLockFieldsClear()
         && photosInRange()
-        && request.resource.data.get('imagesPurgedAt', null) == null;
+        && request.resource.data.get('imagesPurgedAt', null) == null
+        && activeBranchId(request.resource.data.branchId)
+        && request.resource.data.branchId == get(userPath()).data.branchId;
       allow update: if reservationUntouched()
         && clientCannotReserveOrSell()
+        && request.resource.data.get('branchId', null) == resource.data.get('branchId', null)
         && (
           (isOperator() && (photosInRange() || adminClearedPhotos()) && (adminClearedPhotos() || purgeStampUntouched()))
+          || (isBranchAdminFor(resource.data.branchId) && photosInRange() && purgeStampUntouched())
           || (signedIn()
             && resource.data.sellerId == request.auth.uid
             && resource.data.status in ['PENDING_APPROVAL', 'ACTIVE', 'REJECTED']
@@ -187,6 +250,7 @@ service cloud.firestore {
     // Buyers and sellers read only their own orders. Writes stay in Cloud Functions.
     match /orders/{orderId} {
       allow read: if isOperator()
+        || isBranchAdminFor(resource.data.branchId)
         || (signedIn() && (
           resource.data.buyerId == request.auth.uid
           || resource.data.sellerId == request.auth.uid
@@ -215,6 +279,7 @@ service cloud.firestore {
 
     match /delivery_trips/{tripId} {
       allow read: if isOperator()
+        || isBranchAdminFor(resource.data.branchId)
         || (signedIn() && (
           resource.data.driverId == request.auth.uid
           || request.auth.uid in resource.data.get('participantIds', [])
@@ -236,6 +301,35 @@ service cloud.firestore {
 
     match /kshop_reconciliations/{day} {
       allow read: if isOperator();
+      allow create, update, delete: if false;
+    }
+
+    match /branches/{branchId} {
+      allow read: if isHqAdmin()
+        || (signedIn() && resource.data.isActive == true);
+      allow create, update, delete: if false;
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+      allow create, update, delete: if false;
+    }
+
+    match /monthly_expenses/{expenseId} {
+      allow read: if isHqAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /system_backups/{backupId} {
+      allow read: if isHqAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Members read their own tickets. Admins read all. Writes stay in Cloud Functions.
+    match /support_tickets/{ticketId} {
+      allow read: if isHqAdmin()
+        || isBranchAdminFor(resource.data.branchId)
+        || (signedIn() && resource.data.uid == request.auth.uid);
       allow create, update, delete: if false;
     }
   }

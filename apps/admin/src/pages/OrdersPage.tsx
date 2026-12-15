@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
+import { collection, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { getDownloadURL, ref } from 'firebase/storage';
 import { collectionNames } from '@local2hand/shared';
 import { db, functions, storage } from '../firebase';
+import { BranchMark, useHqBranch, useOperationalBranch } from '../hqBranch';
 import { baht } from '../lib/labels';
 
 const STATUS_LABEL: Record<string, string> = {
@@ -33,6 +34,7 @@ interface OrderRow {
   sellerNet: number;
   buyerId: string;
   sellerId: string;
+  branchId: string | null;
   slipPath: string | null;
   paymentText: string;
   pickupText: string;
@@ -56,6 +58,7 @@ function readRow(id: string, data: Record<string, unknown>): OrderRow {
     sellerNet: money(data.sellerNet),
     buyerId: typeof data.buyerId === 'string' ? data.buyerId : '',
     sellerId: typeof data.sellerId === 'string' ? data.sellerId : '',
+    branchId: typeof data.branchId === 'string' && data.branchId ? data.branchId : null,
     slipPath: typeof data.slipStoragePath === 'string' ? data.slipStoragePath : null,
     paymentText: JSON.stringify(payment, null, 2),
     pickupText: pickup
@@ -65,6 +68,8 @@ function readRow(id: string, data: Record<string, unknown>): OrderRow {
 }
 
 export function OrdersPage() {
+  const operational = useOperationalBranch();
+  const { branchName } = useHqBranch();
   const [rows, setRows] = useState<OrderRow[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
   const [slipUrl, setSlipUrl] = useState<string | null>(null);
@@ -74,12 +79,19 @@ export function OrdersPage() {
   const [probing, setProbing] = useState(false);
 
   useEffect(() => {
-    if (!db) return undefined;
-    const listed = query(collection(db, collectionNames.orders), orderBy('createdAt', 'desc'));
+    if (!db || operational === '') return undefined;
+    const listed = operational
+      ? query(collection(db, collectionNames.orders), where('branchId', '==', operational))
+      : query(collection(db, collectionNames.orders), orderBy('createdAt', 'desc'));
     return onSnapshot(listed, (snap) => {
-      setRows(snap.docs.map((item) => readRow(item.id, item.data())));
+      const next = snap.docs.map((item) => ({
+        row: readRow(item.id, item.data()),
+        createdAt: typeof item.get('createdAt') === 'string' ? item.get('createdAt') as string : '',
+      }));
+      next.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+      setRows(next.map((item) => item.row));
     }, (cause) => setError(cause.message));
-  }, []);
+  }, [operational]);
 
   useEffect(() => {
     const row = rows.find((item) => item.id === openId);
@@ -121,8 +133,11 @@ export function OrdersPage() {
     <section className="space-y-4">
       <div>
         <h1 className="text-2xl font-bold">คำสั่งซื้อและสลิป</h1>
-        <p className="mt-1 text-sm text-stone-600">ดูสถานะ ระยะทาง ค่าส่ง และค่าคอม รูปสลิปเปิดได้เมื่อผู้ซื้ออัปโหลดไว้</p>
+        <p className="mt-1 text-sm text-stone-600">
+          {operational ? `ประวัติซื้อขายในสาขา ${branchName(operational)}` : 'ดูสถานะ ระยะทาง ค่าส่ง และค่าคอม รูปสลิปเปิดได้เมื่อผู้ซื้ออัปโหลดไว้'}
+        </p>
       </div>
+      {operational === '' ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">บัญชียังไม่ได้ผูกสาขา</p> : null}
       {error ? <p className="rounded-xl bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
 
       <div className="space-y-3 rounded-2xl bg-white p-4 shadow-sm">
@@ -142,6 +157,7 @@ export function OrdersPage() {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-lg font-bold">{row.title}</h2>
+                <p className="mt-1"><BranchMark branchId={row.branchId} /></p>
                 <p className="text-sm text-stone-600">{STATUS_LABEL[row.status] ?? row.status} · {row.id}</p>
                 <p className="mt-1 text-sm">
                   ระยะทาง {row.distanceKm.toFixed(1)} กม.{row.estimated ? ' (ประมาณ)' : ''} · ค่าส่ง {baht(row.deliveryFee)} · ค่าคอม {baht(row.commission)}

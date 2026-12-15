@@ -12,7 +12,13 @@ export const KYC_IMAGES_PER_DOCUMENT = 1;
 export const DEFAULT_MEDIA_RETENTION_DAYS = 30;
 export const MS_PER_DAY = 86_400_000;
 
-const PROTECTED_PREFIXES = ['order_slips/', 'kyc_docs/', 'payout_slips/', 'refund_slips/'] as const;
+const PROTECTED_PREFIXES = [
+  'order_slips/',
+  'kyc_docs/',
+  'payout_slips/',
+  'refund_slips/',
+  'support_attachments/',
+] as const;
 const PURGE_PREFIXES = ['products/', 'trip_proofs/'] as const;
 
 export function countInRange(count: number, min: number, max: number): boolean {
@@ -80,7 +86,7 @@ export function proofUrlsAccepted(urls: readonly string[], prefix: string, min: 
  */
 export function pathsSafeToDelete(paths: readonly string[]): string[] {
   if (paths.some((path) => isProtectedMediaPath(path) || !isPurgeableMediaPath(path))) {
-    throw new Error('refusing to delete a payment slip, a payout slip, a refund slip, a KYC document, claim evidence, or an unknown object');
+    throw new Error('refusing to delete a payment slip, a payout slip, a refund slip, a KYC document, claim evidence, a support attachment, or an unknown object');
   }
   return [...paths];
 }

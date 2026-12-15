@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { collection, doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { collectionNames, readPrivateProfile, type UserRole } from '@local2hand/shared';
+import { collectionNames, readBranchLocator, readPrivateProfile, type UserRole } from '@local2hand/shared';
+import { useAdminAuth } from '../auth';
 import { StopsMap, type MapPoint } from '../components/StopsMap';
 import { db, functions } from '../firebase';
 
@@ -133,6 +134,10 @@ function moveStop(stops: DraftStop[], index: number, direction: -1 | 1): DraftSt
 }
 
 export function DispatchPage() {
+  const { branchScope } = useAdminAuth();
+  const [branches, setBranches] = useState<{ id: string; name: string }[]>([]);
+  const [pickedBranch, setPickedBranch] = useState('');
+  const branchId = branchScope === null ? pickedBranch : branchScope;
   const [orders, setOrders] = useState<PaidOrder[]>([]);
   const [orderStatus, setOrderStatus] = useState<Record<string, string>>({});
   const [drivers, setDrivers] = useState<{ id: string; name: string }[]>([]);
@@ -150,8 +155,27 @@ export function DispatchPage() {
 
   useEffect(() => {
     if (!db) return undefined;
+    return onSnapshot(query(collection(db, collectionNames.branches), where('isActive', '==', true)), (snap) => {
+      const next = snap.docs.flatMap((item) => {
+        const branch = readBranchLocator(item.id, item.data());
+        return branch ? [{ id: branch.id, name: branch.name }] : [];
+      });
+      next.sort((left, right) => left.name.localeCompare(right.name, 'th'));
+      setBranches(next);
+    });
+  }, []);
+
+  useEffect(() => {
+    setSelected([]);
+    setStops([]);
+    setTripId('');
+    setDriverId('');
+  }, [branchId]);
+
+  useEffect(() => {
+    if (!db || !branchId) return undefined;
     const database = db;
-    const stopOrders = onSnapshot(collection(database, collectionNames.orders), (snap) => {
+    const stopOrders = onSnapshot(query(collection(database, collectionNames.orders), where('branchId', '==', branchId)), (snap) => {
       const rows: PaidOrder[] = [];
       const statuses: Record<string, string> = {};
       snap.docs.forEach((item) => {
@@ -163,16 +187,22 @@ export function DispatchPage() {
       setOrders(rows);
       setOrderStatus(statuses);
     });
-    const stopUsers = onSnapshot(collection(database, collectionNames.users), (snap) => {
+    const driverQuery = branchScope === null
+      ? collection(database, collectionNames.users)
+      : query(collection(database, collectionNames.users), where('assignedBranchId', '==', branchId));
+    const stopUsers = onSnapshot(driverQuery, (snap) => {
       setDrivers(snap.docs.flatMap((item) => {
         const roles = item.get('roles');
         const list = Array.isArray(roles) ? roles.filter((role): role is UserRole => typeof role === 'string') : [];
+        const posted = item.get('assignedBranchId') === branchId;
+        const rehearsalAdmin = branchScope === null && list.includes('admin');
+        if (!posted && !rehearsalAdmin) return [];
         if (!list.includes('driver') && !list.includes('admin')) return [];
         const name = typeof item.get('displayName') === 'string' ? item.get('displayName').trim() : '';
         return [{ id: item.id, name: name || item.id }];
       }));
     });
-    const stopTrips = onSnapshot(collection(database, collectionNames.deliveryTrips), (snap) => {
+    const stopTrips = onSnapshot(query(collection(database, collectionNames.deliveryTrips), where('branchId', '==', branchId)), (snap) => {
       setTrips(snap.docs.flatMap((item) => {
         const row = readTrip(item.id, item.data());
         return row ? [row] : [];
@@ -183,7 +213,7 @@ export function DispatchPage() {
       stopUsers();
       stopTrips();
     };
-  }, []);
+  }, [branchId, branchScope]);
 
   const selectable = useMemo(
     () => orders.filter((order) => order.status === 'PAID' || (tripId !== '' && order.status === 'ASSIGNED_TRIP')),
@@ -257,13 +287,14 @@ export function DispatchPage() {
   }
 
   async function saveTrip() {
-    if (!functions) return;
+    if (!functions || !branchId) return;
     setBusy(true);
     setError('');
     setSaved('');
     try {
       const call = httpsCallable<Record<string, unknown>, { tripId: string }>(functions, 'createOrUpdateDeliveryTrip');
       const result = await call({
+        branchId,
         tripId: tripId || undefined,
         tripDate,
         driverId,
@@ -283,8 +314,19 @@ export function DispatchPage() {
     <section className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold">จัดรอบรถ EV</h1>
-        <p className="mt-1 text-sm text-stone-600">ออเดอร์ที่ชำระแล้วและรอจัดรถ ค่าเริ่มต้นจัดจุดรับของขึ้นก่อนแล้วตามด้วยจุดส่งของ</p>
+        <p className="mt-1 text-sm text-stone-600">จัดทีละสาขา ออเดอร์และคนขับต้องอยู่ในสาขาเดียวกัน ค่าเริ่มต้นจัดจุดรับของขึ้นก่อนแล้วตามด้วยจุดส่งของ</p>
       </div>
+      {branchScope === '' ? <p className="rounded-xl bg-amber-50 px-3 py-2 text-sm text-amber-900">บัญชียังไม่ได้ผูกสาขา</p> : null}
+      {branchScope === null ? (
+        <label className="block max-w-sm text-sm font-semibold">
+          สาขา
+          <select value={pickedBranch} onChange={(event) => setPickedBranch(event.target.value)} className="mt-1 w-full rounded-xl border border-stone-200 px-3 py-2">
+            <option value="">เลือกสาขา</option>
+            {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+          </select>
+        </label>
+      ) : branchScope ? <p className="text-sm font-semibold text-pine">สาขา {branches.find((branch) => branch.id === branchScope)?.name ?? branchScope}</p> : null}
+      {!branchId ? <p className="text-sm text-stone-500">เลือกสาขาก่อนจัดรอบรถ</p> : null}
       {error ? <p className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-800">{error}</p> : null}
       {saved ? <p className="rounded-xl bg-emerald-50 px-3 py-2 text-sm text-emerald-800">{saved}</p> : null}
 

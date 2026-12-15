@@ -1,11 +1,12 @@
-import React, { useEffect, useState } from 'react';
-import { Image, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useState, useEffect } from 'react';
+import { Alert, Image, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { claimWindowIsOpen } from '@local2hand/shared';
+import { claimWindowIsOpen, collectionNames, type Receipt } from '@local2hand/shared';
 import { useAuth } from '../auth/AuthContext';
+import { OrderPapers, readReceipt } from '../components/OrderPapers';
 import { SellerEarnings } from '../components/SellerEarnings';
 import { Choice, Notice, PrimaryButton, QuietButton } from '../components/ui';
 import { callableMessage, functions, requireDb } from '../firebase/client';
@@ -21,8 +22,27 @@ import {
 import type { OrdersStackParamList } from '../navigation/types';
 import { colors, space } from '../theme';
 
-type Side = 'buy' | 'sell';
+type Tab = 'listings' | 'buy' | 'sell';
 type HistoryFilter = 'all' | 'pay' | 'ship' | 'done' | 'claim';
+type Listing = {
+  id: string;
+  title: string;
+  status: string;
+  price: number;
+  note: string | null;
+  photoUrl: string | null;
+  createdAt: string;
+};
+
+const LISTING_LABEL: Record<string, string> = {
+  PENDING_APPROVAL: 'รออนุมัติ',
+  ACTIVE: 'กำลังขาย',
+  RESERVED: 'ถูกจอง',
+  SOLD: 'ขายแล้ว',
+  REJECTED: 'ไม่อนุมัติ',
+  REMOVED: 'นำออก',
+  CANCELLED_BY_SELLER: 'ยกเลิกการลงขาย',
+};
 
 const FILTERS: { id: HistoryFilter; label: string }[] = [
   { id: 'all', label: 'ทั้งหมด' },
@@ -35,7 +55,7 @@ const FILTERS: { id: HistoryFilter; label: string }[] = [
 function matchesFilter(order: OrderView, filter: HistoryFilter): boolean {
   if (filter === 'pay') return order.status === 'RESERVED' || order.status === 'EXPIRED';
   if (filter === 'ship') return order.status === 'PAID' || order.status === 'ASSIGNED' || order.status === 'ASSIGNED_TRIP' || order.status === 'PICKED_UP';
-  if (filter === 'done') return order.status === 'DELIVERED' || order.status === 'REFUNDED' || order.status === 'PICKUP_REJECTED' || order.status === 'CANCELLED';
+  if (filter === 'done') return order.status === 'DELIVERED' || order.status === 'SETTLED' || order.status === 'REFUNDED' || order.status === 'PICKUP_REJECTED' || order.status === 'CANCELLED' || order.status === 'CANCELLED_BY_BUYER';
   if (filter === 'claim') return order.status === 'DISPUTED' || order.claim.status !== 'NONE';
   return true;
 }
@@ -44,10 +64,12 @@ export function OrdersScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<OrdersStackParamList>>();
   const { user } = useAuth();
   const rules = useBusinessRules();
-  const [side, setSide] = useState<Side>('buy');
+  const [tab, setTab] = useState<Tab>('buy');
   const [filter, setFilter] = useState<HistoryFilter>('all');
+  const [listings, setListings] = useState<Listing[]>([]);
   const [bought, setBought] = useState<OrderView[]>([]);
   const [sold, setSold] = useState<OrderView[]>([]);
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [now, setNow] = useState(Date.now());
   const [error, setError] = useState('');
   const [windows, setWindows] = useState<Record<string, string>>({});
@@ -75,13 +97,42 @@ export function OrdersScreen() {
         return row ? [row] : [];
       })));
     }, (cause) => setError(callableMessage(cause)));
+    const stopListings = onSnapshot(
+      query(collection(database, collectionNames.products), where('sellerId', '==', uid)),
+      (snap) => {
+        const next = snap.docs.map((item) => {
+          const data = item.data();
+          const photos = data.photoUrls;
+          return {
+            id: item.id,
+            title: typeof data.title === 'string' ? data.title : 'สินค้า',
+            status: typeof data.status === 'string' ? data.status : '',
+            price: typeof data.price === 'number' ? data.price : 0,
+            note: typeof data.moderationNote === 'string' ? data.moderationNote : null,
+            photoUrl: Array.isArray(photos) && typeof photos[0] === 'string' ? photos[0] : null,
+            createdAt: typeof data.createdAt === 'string' ? data.createdAt : '',
+          };
+        });
+        next.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+        setListings(next);
+      },
+      (cause) => setError(callableMessage(cause)),
+    );
+    const stopReceipts = onSnapshot(query(collection(database, 'receipts'), where('targetUid', '==', uid)), (snap) => {
+      setReceipts(snap.docs.flatMap((item) => {
+        const row = readReceipt(item.data());
+        return row ? [row] : [];
+      }));
+    }, (cause) => setError(callableMessage(cause)));
     return () => {
       stopBuy();
       stopSell();
+      stopListings();
+      stopReceipts();
     };
   }, [user]);
 
-  const rows = (side === 'buy' ? bought : sold).filter((order) => matchesFilter(order, filter));
+  const rows = (tab === 'sell' ? sold : bought).filter((order) => matchesFilter(order, filter));
 
   async function markReady(order: OrderView) {
     if (!functions) return;
@@ -101,28 +152,43 @@ export function OrdersScreen() {
 
   return (
     <ScrollView contentContainerStyle={styles.page}>
-      <Text style={styles.title}>รายการสั่งซื้อของฉัน</Text>
-      <View style={styles.switcher}>
-        <Choice label="รายการที่ฉันซื้อ" selected={side === 'buy'} onPress={() => setSide('buy')} />
-        <Choice label="รายการที่ฉันขาย" selected={side === 'sell'} onPress={() => setSide('sell')} />
-      </View>
+      <Text style={styles.title}>รายการของฉัน</Text>
       <View style={styles.filters}>
-        {FILTERS.map((item) => (
-          <Choice key={item.id} label={item.label} selected={filter === item.id} onPress={() => setFilter(item.id)} />
-        ))}
+        <Choice label="ประวัติการลงขาย" selected={tab === 'listings'} onPress={() => setTab('listings')} />
+        <Choice label="ประวัติการซื้อ" selected={tab === 'buy'} onPress={() => setTab('buy')} />
+        <Choice label="ประวัติการขาย" selected={tab === 'sell'} onPress={() => setTab('sell')} />
       </View>
-      <Text style={styles.side}>{side === 'buy' ? 'ประวัติการซื้อ' : 'ประวัติการขาย'}</Text>
+      {tab === 'listings' ? null : (
+        <View style={styles.filters}>
+          {FILTERS.map((item) => (
+            <Choice key={item.id} label={item.label} selected={filter === item.id} onPress={() => setFilter(item.id)} />
+          ))}
+        </View>
+      )}
+      <Text style={styles.side}>
+        {tab === 'listings' ? 'ประวัติการลงขาย (สินค้าของฉัน)' : tab === 'buy' ? 'ประวัติการซื้อ' : 'ประวัติการขาย'}
+      </Text>
       {error ? <Notice tone="danger" text={error} /> : null}
-      {rows.length === 0 ? <Text style={styles.muted}>ยังไม่มีรายการ</Text> : null}
-      {rows.map((order) => {
+      {tab === 'listings' && listings.length === 0 ? <Text style={styles.muted}>ยังไม่มีประกาศ</Text> : null}
+      {tab === 'listings' ? listings.map((item) => (
+        <View key={item.id} style={styles.card}>
+          {item.photoUrl ? <Image source={{ uri: item.photoUrl }} style={styles.photo} /> : null}
+          <Text style={styles.name}>{item.title}</Text>
+          <Text style={[styles.badge, badgeStyle(item.status)]}>{LISTING_LABEL[item.status] ?? item.status}</Text>
+          <Text style={styles.amount}>{baht(item.price)}</Text>
+          {item.status === 'REJECTED' && item.note ? <Notice tone="danger" text={`เหตุผลที่ไม่อนุมัติ: ${item.note}`} /> : null}
+          <ListingActions item={item} busy={busyId === item.id} onBusy={setBusyId} onError={setError} />
+        </View>
+      )) : null}
+      {tab !== 'listings' && rows.length === 0 ? <Text style={styles.muted}>ยังไม่มีรายการ</Text> : null}
+      {tab === 'listings' ? null : rows.map((order) => {
         const left = order.reservedUntilMs === null ? 0 : order.reservedUntilMs - now;
-        const canPay = side === 'buy' && order.status === 'RESERVED' && left > 0;
-        const claimOpen = side === 'buy'
+        const canPay = tab === 'buy' && order.status === 'RESERVED' && left > 0;
+        const claimOpen = tab === 'buy'
           && order.status === 'DELIVERED'
           && order.claim.status === 'NONE'
           && claimWindowIsOpen(order.claimDeadlineAt, now);
         const claimLeft = order.claimDeadlineAt ? Date.parse(order.claimDeadlineAt) - now : 0;
-        const showEarnings = side === 'sell' && (order.status === 'DELIVERED' || order.status === 'DISPUTED' || order.status === 'REFUNDED' || order.claim.status !== 'NONE');
         return (
           <View key={order.id} style={styles.card}>
             {order.imagesPurgedAt ? (
@@ -134,25 +200,27 @@ export function OrdersScreen() {
             ) : null}
             <Text style={styles.name}>{order.productTitle}</Text>
             <Text style={styles.meta}>{ORDER_STATUS_LABEL[order.status] ?? order.status}</Text>
-            {side === 'buy' && PROGRESS[order.status] ? <Notice tone="ok" text={PROGRESS[order.status]} /> : null}
-            {side === 'buy' && order.status === 'PICKED_UP' ? <DeliveryOtp orderId={order.id} /> : null}
+            {tab === 'buy' && PROGRESS[order.status] ? <Notice tone="ok" text={PROGRESS[order.status]} /> : null}
+            {tab === 'buy' && order.status === 'PICKED_UP' ? <DeliveryOtp orderId={order.id} /> : null}
             <Text style={styles.meta}>{formatKm(order.distanceKm, order.isEstimatedDistance)} · ค่าส่ง {baht(order.deliveryFee)}</Text>
-            <Text style={styles.amount}>{side === 'sell' ? `รับสุทธิ ${baht(order.sellerNet)}` : baht(order.totalBuyerPay)}</Text>
-            {side === 'buy' && (order.status === 'DELIVERED' || order.status === 'DISPUTED' || order.claim.status !== 'NONE') ? (
+            <Text style={styles.amount}>{tab === 'sell' ? `รับสุทธิ ${baht(order.sellerNet)}` : baht(order.totalBuyerPay)}</Text>
+            {tab === 'buy' && (order.status === 'DELIVERED' || order.status === 'DISPUTED' || order.claim.status !== 'NONE') ? (
               <Notice tone="warn" text={`แจ้งเคลมสินค้าได้ภายใน ${rules.claimWindowHours} ชั่วโมงหลังรับสินค้า`} />
             ) : null}
             {claimOpen ? <Text style={styles.meta}>เหลือเวลาเคลม {claimLeftLabel(claimLeft)}</Text> : null}
             {claimOpen ? (
               <PrimaryButton label="แจ้งเคลมสินค้า" onPress={() => navigation.navigate('OrderDetail', { orderId: order.id })} />
             ) : null}
-            {showEarnings ? <SellerEarnings order={order} rules={rules} /> : null}
+            {tab === 'sell' && order.status !== 'RESERVED' && order.status !== 'EXPIRED' && order.status !== 'CANCELLED' ? (
+              <SellerEarnings order={order} rules={rules} />
+            ) : null}
             {canPay ? <Text style={styles.meta}>เหลือเวลา {formatRemaining(left)}</Text> : null}
             {canPay ? (
               <PrimaryButton label="จ่ายเงินต่อ" onPress={() => navigation.navigate('Checkout', { orderId: order.id })} />
             ) : null}
-            {side === 'buy' && order.status === 'PAID' ? <Notice tone="ok" text="ชำระเงินแล้ว" /> : null}
-            {side === 'sell' && order.status === 'RESERVED' ? <Text style={styles.meta}>รอลูกค้าชำระเงิน</Text> : null}
-            {side === 'sell' && order.status === 'PAID' ? (
+            {tab === 'buy' && order.status === 'PAID' ? <Notice tone="ok" text="ชำระเงินแล้ว" /> : null}
+            {tab === 'sell' && order.status === 'RESERVED' ? <Text style={styles.meta}>รอลูกค้าชำระเงิน</Text> : null}
+            {tab === 'sell' && order.status === 'PAID' ? (
               <View style={styles.form}>
                 <TextInput
                   value={windows[order.id] ?? order.pickupReady?.windowText ?? ''}
@@ -175,6 +243,15 @@ export function OrdersScreen() {
                   busy={busyId === order.id}
                 />
               </View>
+            ) : null}
+            {user ? (
+              <OrderPapers
+                order={order}
+                uid={user.uid}
+                isBuyer={tab === 'buy'}
+                isSeller={tab === 'sell'}
+                receipts={receipts}
+              />
             ) : null}
             <QuietButton label="ดูประวัติการซื้อขาย" onPress={() => navigation.navigate('OrderDetail', { orderId: order.id })} />
           </View>
@@ -218,6 +295,88 @@ function DeliveryOtp({ orderId }: { orderId: string }) {
   );
 }
 
+function ListingActions({
+  item,
+  busy,
+  onBusy,
+  onError,
+}: {
+  item: Listing;
+  busy: boolean;
+  onBusy: (id: string | null) => void;
+  onError: (message: string) => void;
+}) {
+  const [price, setPrice] = useState(String(item.price));
+  const [reason, setReason] = useState('ขายที่อื่นแล้ว');
+  const editable = item.status === 'PENDING_APPROVAL' || item.status === 'ACTIVE';
+  if (!editable || !functions) return null;
+  const client = functions;
+
+  async function savePrice() {
+    const next = Number(price);
+    if (!Number.isFinite(next) || next <= 0) {
+      onError('ราคาต้องมากกว่า 0');
+      return;
+    }
+    onBusy(item.id);
+    onError('');
+    try {
+      const call = httpsCallable(client, 'updateMyProductPrice');
+      await call({ productId: item.id, price: next });
+    } catch (cause) {
+      onError(callableMessage(cause));
+    } finally {
+      onBusy(null);
+    }
+  }
+
+  function cancelListing() {
+    Alert.alert('ยกเลิกการลงขาย', 'สินค้าจะออกจากฟีดของสาขา', [
+      { text: 'ไม่ยกเลิก', style: 'cancel' },
+      {
+        text: 'ยกเลิกการลงขาย',
+        style: 'destructive',
+        onPress: () => {
+          onBusy(item.id);
+          onError('');
+          const call = httpsCallable(client, 'cancelMyProductListing');
+          call({ productId: item.id, reason: reason.trim() || 'ขายที่อื่นแล้ว' })
+            .catch((cause) => onError(callableMessage(cause)))
+            .finally(() => onBusy(null));
+        },
+      },
+    ]);
+  }
+
+  return (
+    <View style={styles.form}>
+      <TextInput
+        value={price}
+        onChangeText={setPrice}
+        keyboardType="number-pad"
+        placeholder="ราคาใหม่"
+        placeholderTextColor={colors.muted}
+        style={styles.input}
+      />
+      <PrimaryButton label="แก้ไขราคา" onPress={() => void savePrice()} busy={busy} />
+      <TextInput
+        value={reason}
+        onChangeText={setReason}
+        placeholder="เหตุผล เช่น ขายที่อื่นแล้ว"
+        placeholderTextColor={colors.muted}
+        style={styles.input}
+      />
+      <QuietButton label="ยกเลิกการลงขาย" onPress={cancelListing} />
+    </View>
+  );
+}
+
+function badgeStyle(status: string) {
+  if (status === 'REJECTED') return styles.badgeRejected;
+  if (status === 'ACTIVE' || status === 'SOLD') return styles.badgeLive;
+  return styles.badgeWait;
+}
+
 function claimLeftLabel(ms: number): string {
   const total = Math.max(0, Math.ceil(ms / 1000));
   const hours = Math.floor(total / 3600);
@@ -232,13 +391,16 @@ function sortOrders(rows: OrderView[]): OrderView[] {
 const styles = StyleSheet.create({
   page: { backgroundColor: colors.bg, gap: 12, padding: space.md, paddingBottom: 40 },
   title: { color: colors.ink, fontSize: 24, fontWeight: '800' },
-  switcher: { flexDirection: 'row', gap: 8 },
   filters: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   side: { color: colors.greenDark, fontSize: 16, fontWeight: '700' },
   muted: { color: colors.muted },
   card: { backgroundColor: colors.card, borderRadius: 16, gap: 8, padding: space.md },
   photo: { borderRadius: 12, height: 120, width: '100%' },
   name: { color: colors.ink, fontSize: 18, fontWeight: '700' },
+  badge: { alignSelf: 'flex-start', borderRadius: 999, fontSize: 13, fontWeight: '800', overflow: 'hidden', paddingHorizontal: 10, paddingVertical: 4 },
+  badgeLive: { backgroundColor: colors.greenSoft, color: colors.greenDark },
+  badgeWait: { backgroundColor: colors.warnSoft, color: colors.warn },
+  badgeRejected: { backgroundColor: colors.dangerSoft, color: colors.danger },
   meta: { color: colors.muted, fontSize: 14 },
   amount: { color: colors.greenDark, fontSize: 18, fontWeight: '800' },
   form: { gap: 8 },

@@ -43,6 +43,8 @@ async function loadProfile(uid: string): Promise<{ profile: UserPublicProfile; p
       verificationStatus: null,
       verificationReviewedAt: null,
       verificationHistory: [],
+      assignedBranchId: null,
+      branchId: null,
       createdAt: new Date().toISOString(),
     };
     await setDoc(userRef, profile);

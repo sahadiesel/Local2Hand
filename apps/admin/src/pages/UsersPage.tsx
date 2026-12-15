@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { arrayUnion, collection, deleteDoc, doc, getDoc, onSnapshot, setDoc, updateDoc } from 'firebase/firestore';
+import { arrayUnion, collection, deleteDoc, doc, getDoc, onSnapshot, query, setDoc, updateDoc, where } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import {
   collectionNames,
   emptyVerificationDocs,
@@ -8,9 +9,11 @@ import {
   type VerificationDocs,
   type VerificationReviewEvent,
   type VerificationStatus,
+  scoreBranchScope,
 } from '@local2hand/shared';
 import { useAdminAuth } from '../auth';
-import { db, storage } from '../firebase';
+import { db, functions, storage } from '../firebase';
+import { BranchMark, useHqBranch, useOperationalBranch } from '../hqBranch';
 import { ROLE_LABEL, formatBangkokDateTime, verificationLabel } from '../lib/labels';
 import { seedMockUsers } from '../lib/seedUsers';
 
@@ -18,10 +21,14 @@ type Row = {
   id: string;
   displayName: string;
   roles: UserRole[];
+  branchId: string | null;
+  assignedBranchId: string | null;
   verificationStatus: VerificationStatus | null;
   verificationReviewedAt: string | null;
   verificationHistory: VerificationReviewEvent[];
 };
+
+type BranchChoice = { id: string; name: string };
 
 type Filter = 'pending' | UserRole | 'all';
 
@@ -34,7 +41,7 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: 'all', label: 'ทั้งหมด' },
 ];
 
-const ALL_ROLES: UserRole[] = ['buyer', 'seller', 'driver', 'staff', 'admin'];
+const ALL_ROLES: UserRole[] = ['buyer', 'seller', 'driver', 'staff', 'admin', 'branch_admin'];
 const DOC_LABEL: Record<keyof VerificationDocs, string> = {
   nationalId: 'บัตรประชาชน',
   driverLicense: 'ใบขับขี่',
@@ -96,12 +103,17 @@ function TrashIcon() {
 }
 
 export function UsersPage() {
-  const { pricing } = useAdminAuth();
+  const { pricing, branchScope } = useAdminAuth();
+  const operational = useOperationalBranch();
+  const { branchName } = useHqBranch();
   const [rows, setRows] = useState<Row[]>([]);
   const [filter, setFilter] = useState<Filter>('pending');
   const [selected, setSelected] = useState<Row | null>(null);
   const [detail, setDetail] = useState<PrivateProfile | null>(null);
   const [roles, setRoles] = useState<UserRole[]>([]);
+  const [branches, setBranches] = useState<BranchChoice[]>([]);
+  const [postRole, setPostRole] = useState<'branch_admin' | 'driver'>('branch_admin');
+  const [postBranchId, setPostBranchId] = useState('');
   const [reason, setReason] = useState('');
   const [reasonNeeded, setReasonNeeded] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
@@ -123,16 +135,21 @@ export function UsersPage() {
   }, []);
 
   useEffect(() => {
-    if (!db) return undefined;
+    if (!db || operational === '') return undefined;
     const database = db;
     let ticket = 0;
-    return onSnapshot(collection(database, collectionNames.users), (snap) => {
+    const listed = operational
+      ? query(collection(database, collectionNames.users), where('branchId', '==', operational))
+      : collection(database, collectionNames.users);
+    return onSnapshot(listed, (snap) => {
       const current = ticket + 1;
       ticket = current;
       const next = snap.docs.map((item) => ({
         id: item.id,
         displayName: typeof item.get('displayName') === 'string' ? item.get('displayName') : '',
         roles: asRoles(item.get('roles')),
+        branchId: typeof item.get('branchId') === 'string' && item.get('branchId') ? item.get('branchId') as string : null,
+        assignedBranchId: typeof item.get('assignedBranchId') === 'string' ? item.get('assignedBranchId') as string : null,
         verificationStatus: asStatus(item.get('verificationStatus')),
         verificationReviewedAt: typeof item.get('verificationReviewedAt') === 'string'
           ? item.get('verificationReviewedAt') as string
@@ -151,7 +168,22 @@ export function UsersPage() {
         if (ticket === current) setError(cause instanceof Error ? cause.message : 'โหลดชื่อจริงไม่สำเร็จ');
       });
     }, (cause) => setError(cause.message));
-  }, []);
+  }, [operational]);
+
+  useEffect(() => {
+    if (!db || !pricing) return undefined;
+    return onSnapshot(collection(db, collectionNames.branches), (snap) => {
+      setBranches(snap.docs.map((item) => ({
+        id: item.id,
+        name: typeof item.get('name') === 'string' ? item.get('name') as string : item.id,
+      })));
+    });
+  }, [pricing]);
+
+  const summary = useMemo(() => scoreBranchScope(null, rows.map((row) => ({
+    branchId: row.branchId,
+    roles: row.roles,
+  })), []), [rows]);
 
   const visible = useMemo(() => rows.filter((row) => {
     if (filter === 'all') return true;
@@ -163,6 +195,8 @@ export function UsersPage() {
     if (!db) return;
     setSelected(row);
     setRoles(row.roles);
+    setPostBranchId(row.assignedBranchId ?? '');
+    setPostRole(row.roles.includes('branch_admin') ? 'branch_admin' : 'driver');
     setError('');
     setReasonNeeded(false);
     const snap = await getDoc(doc(db, collectionNames.users, row.id, 'private', 'profile'));
@@ -245,6 +279,40 @@ export function UsersPage() {
     }
   }
 
+  async function postToBranch(revoke: boolean) {
+    if (!functions || !selected || !pricing) return;
+    if (!revoke && !postBranchId) {
+      setError('เลือกสาขาที่สังกัด');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const call = httpsCallable<
+        { uid: string; role: 'branch_admin' | 'driver'; assignedBranchId: string | null },
+        { roles: UserRole[]; assignedBranchId: string | null }
+      >(functions, 'assignUserBranchRole');
+      const result = await call({
+        uid: selected.id,
+        role: postRole,
+        assignedBranchId: revoke ? null : postBranchId,
+      });
+      const next = {
+        ...selected,
+        roles: result.data.roles,
+        assignedBranchId: result.data.assignedBranchId,
+      };
+      setSelected(next);
+      setRoles(result.data.roles);
+      setPostBranchId(result.data.assignedBranchId ?? '');
+      flash(revoke ? 'ถอดบทบาทสาขาแล้ว' : 'แต่งตั้งและผูกสาขาแล้ว');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'แต่งตั้งไม่สำเร็จ');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function saveRoles() {
     if (!db || !selected || roles.length === 0) {
       setError('ต้องมีอย่างน้อยหนึ่งบทบาท');
@@ -305,9 +373,19 @@ export function UsersPage() {
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold">ตรวจสอบเอกสารและอนุมัติผู้ใช้</h1>
-        <button type="button" disabled={busy} onClick={() => void seed()} className="rounded-xl border border-pine px-3 py-2 text-sm font-semibold text-pine disabled:opacity-50">
-          สร้างข้อมูลจำลองผู้ใช้และเอกสาร
-        </button>
+        {branchScope ? null : (
+          <button type="button" disabled={busy} onClick={() => void seed()} className="rounded-xl border border-pine px-3 py-2 text-sm font-semibold text-pine disabled:opacity-50">
+            สร้างข้อมูลจำลองผู้ใช้และเอกสาร
+          </button>
+        )}
+      </div>
+      {operational === '' ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">บัญชียังไม่ได้ผูกสาขา</p> : null}
+      {operational ? <p className="text-sm text-stone-600">แสดงเฉพาะผู้ใช้ในสาขา {branchName(operational)}</p> : null}
+      <div className="grid gap-3 sm:grid-cols-4">
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">ผู้ซื้อ</p><p className="text-2xl font-bold">{summary.buyers}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">ผู้ขาย</p><p className="text-2xl font-bold">{summary.sellers}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">คนขับ</p><p className="text-2xl font-bold">{summary.drivers}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">แอดมินสาขา</p><p className="text-2xl font-bold">{summary.branchAdmins}</p></article>
       </div>
       <div className="flex flex-wrap gap-2">
         {FILTERS.map((item) => (
@@ -323,6 +401,7 @@ export function UsersPage() {
           <thead className="bg-emerald-50 text-stone-600">
             <tr>
               <th className="px-3 py-2">ชื่อ</th>
+              <th className="px-3 py-2">สาขา</th>
               <th className="px-3 py-2">บทบาท</th>
               <th className="px-3 py-2">สถานะ</th>
               {pricing ? <th className="w-12 px-3 py-2"><span className="sr-only">ลบ</span></th> : null}
@@ -330,11 +409,14 @@ export function UsersPage() {
           </thead>
           <tbody>
             {visible.length === 0 ? (
-              <tr><td className="px-3 py-6 text-stone-500" colSpan={pricing ? 4 : 3}>ไม่มีรายการในตัวกรองนี้</td></tr>
+              <tr><td className="px-3 py-6 text-stone-500" colSpan={pricing ? 5 : 4}>ไม่มีรายการในตัวกรองนี้</td></tr>
             ) : visible.map((row) => (
               <tr key={row.id} className="border-t hover:bg-emerald-50">
                 <td className="cursor-pointer px-3 py-3 font-semibold" onClick={() => void open(row)}>
                   <MemberName displayName={row.displayName} fullName={fullNames[row.id] ?? ''} />
+                </td>
+                <td className="cursor-pointer px-3 py-3" onClick={() => void open(row)}>
+                  <BranchMark branchId={row.branchId} />
                 </td>
                 <td className="cursor-pointer px-3 py-3" onClick={() => void open(row)}>
                   {row.roles.map((role) => ROLE_LABEL[role]).join(', ') || '—'}
@@ -427,7 +509,7 @@ export function UsersPage() {
                 );
               })}
             </div>
-            <fieldset className="mt-4">
+            {branchScope ? null : <fieldset className="mt-4">
               <legend className="text-sm font-bold">บทบาท</legend>
               <div className="mt-2 flex flex-wrap gap-3">
                 {ALL_ROLES.map((role) => (
@@ -435,6 +517,7 @@ export function UsersPage() {
                     <input
                       type="checkbox"
                       checked={roles.includes(role)}
+                      disabled={role === 'branch_admin'}
                       onChange={(event) => setRoles((current) => event.target.checked ? [...current, role] : current.filter((item) => item !== role))}
                     />
                     {ROLE_LABEL[role]}
@@ -442,7 +525,33 @@ export function UsersPage() {
                 ))}
               </div>
               <button type="button" disabled={busy} onClick={() => void saveRoles()} className="mt-2 rounded-xl border px-3 py-2 text-sm font-semibold disabled:opacity-50">บันทึกบทบาท</button>
-            </fieldset>
+            </fieldset>}
+            {pricing ? (
+              <fieldset className="mt-4 rounded-xl bg-stone-50 p-3">
+                <legend className="px-1 text-sm font-bold">แต่งตั้งแอดมินสาขาหรือคนขับ</legend>
+                <p className="text-xs text-stone-600">บัญชีนี้สังกัดได้หนึ่งสาขา ใช้ร่วมกันระหว่างแอดมินสาขาและคนขับ และอัปเดตทั้ง Firestore กับ custom claims</p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  <label className="text-sm font-semibold">
+                    บทบาท
+                    <select className="mt-1 w-full rounded-xl border px-3 py-2" value={postRole} onChange={(event) => setPostRole(event.target.value as 'branch_admin' | 'driver')}>
+                      <option value="branch_admin">แอดมินสาขา</option>
+                      <option value="driver">คนขับ</option>
+                    </select>
+                  </label>
+                  <label className="text-sm font-semibold">
+                    สาขาที่สังกัด
+                    <select className="mt-1 w-full rounded-xl border px-3 py-2" value={postBranchId} onChange={(event) => setPostBranchId(event.target.value)}>
+                      <option value="">เลือกสาขา</option>
+                      {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+                    </select>
+                  </label>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" disabled={busy} onClick={() => void postToBranch(false)} className="rounded-xl bg-pine px-3 py-2 text-sm font-bold text-white disabled:opacity-50">แต่งตั้ง</button>
+                  <button type="button" disabled={busy} onClick={() => void postToBranch(true)} className="rounded-xl border px-3 py-2 text-sm font-semibold disabled:opacity-50">ถอดถอน</button>
+                </div>
+              </fieldset>
+            ) : null}
             <label className="mt-4 block text-sm font-semibold">
               เหตุผล (บังคับเมื่อไม่อนุมัติหรือระงับ)
               <textarea

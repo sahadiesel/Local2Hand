@@ -13,7 +13,7 @@ import { colors, space } from '../theme';
 const BUYER_KINDS = new Set<ReceiptKind>(['BUYER_DELIVERY', 'ORDER_SUMMARY']);
 const SELLER_KINDS = new Set<ReceiptKind>(['SELLER_COMMISSION', 'SELLER_RETURN_DELIVERY']);
 
-function readReceipt(data: Record<string, unknown>): Receipt | null {
+export function readReceipt(data: Record<string, unknown>): Receipt | null {
   const kind = data.kind;
   const snapshot = data.issuerSnapshot;
   if (typeof data.number !== 'string' || typeof data.orderId !== 'string' || typeof data.targetUid !== 'string') return null;
@@ -47,26 +47,30 @@ function readReceipt(data: Record<string, unknown>): Receipt | null {
   };
 }
 
-export function OrderPapers({ order, uid, isBuyer, isSeller }: {
+export function OrderPapers({ order, uid, isBuyer, isSeller, receipts: provided }: {
   order: OrderView;
   uid: string;
   isBuyer: boolean;
   isSeller: boolean;
+  receipts?: readonly Receipt[];
 }) {
-  const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [loaded, setLoaded] = useState<Receipt[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
+  const live = provided === undefined;
 
   useEffect(() => {
+    if (!live) return undefined;
     const database = requireDb();
     return onSnapshot(query(collection(database, 'receipts'), where('targetUid', '==', uid)), (snap) => {
-      setReceipts(snap.docs.flatMap((item) => {
+      setLoaded(snap.docs.flatMap((item) => {
         const row = readReceipt(item.data());
-        return row && row.orderId === order.id ? [row] : [];
+        return row ? [row] : [];
       }));
     }, (cause) => setError(callableMessage(cause)));
-  }, [order.id, uid]);
+  }, [live, order.id, uid]);
 
+  const receipts = (provided ?? loaded).filter((receipt) => receipt.orderId === order.id);
   const visible = receipts.filter((receipt) => (
     (isBuyer && BUYER_KINDS.has(receipt.kind)) || (isSeller && SELLER_KINDS.has(receipt.kind))
   ));
@@ -100,20 +104,20 @@ export function OrderPapers({ order, uid, isBuyer, isSeller }: {
       {error ? <Text style={styles.meta}>{error}</Text> : null}
       {showSellerSlip ? (
         <View>
-          <Text style={styles.meta}>สลิปโอนเงินคืนผู้ขาย</Text>
+          <Text style={styles.meta}>สลิปโอนเงินคืน</Text>
           <Image source={{ uri: order.payoutSlipUrl ?? '' }} style={styles.photo} />
         </View>
       ) : null}
       {showBuyerSlip ? (
         <View>
-          <Text style={styles.meta}>สลิปคืนเงินผู้ซื้อ</Text>
+          <Text style={styles.meta}>สลิปคืนเงิน</Text>
           <Image source={{ uri: order.buyerRefundSlipUrl ?? '' }} style={styles.photo} />
         </View>
       ) : null}
       {visible.map((receipt) => (
         <QuietButton
           key={receipt.number}
-          label={busy === receipt.number ? 'กำลังสร้าง PDF…' : `ใบเสร็จ ${receipt.number}`}
+          label={busy === receipt.number ? 'กำลังสร้าง PDF…' : `ดูใบเสร็จ PDF ${receipt.number}`}
           onPress={() => void savePdf(receipt)}
           busy={busy === receipt.number}
         />

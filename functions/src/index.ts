@@ -27,3 +27,10 @@ export {
   reconcileKShopDay,
   advancePayoutEligibilityForTest,
 } from './finance';
+export { createSupportTicket, replySupportTicket } from './support';
+export { upsertBranch, assignUserBranchRole, migrateExistingDataToDefaultBranch } from './branches';
+export { updateMyProductPrice, cancelMyProductListing } from './sellerListing';
+export { cancelPaidOrderBeforePickup } from './buyerCancel';
+export { submitSellerReview } from './reviews';
+export { createMonthlyExpense, deleteMonthlyExpense } from './expenses';
+export { scheduledFirestoreBackup, runFirestoreBackupNow } from './backup';

@@ -7,20 +7,25 @@ import {
   PICKUP_PROOF_MIN,
   businessRulesPath,
   claimDeadlineFromDelivery,
+  BRANCH_SLUG,
+  canDispatchBranch,
   collectionNames,
+  deliveryTripBranchDecision,
   deliveryOtpPath,
   emptyOrderClaim,
   inspectText,
   nextActiveDriverIds,
   parseBusinessRules,
   privateProfilePath,
+  readSellerStats,
+  recordCompletedSale,
   proofUrlsAccepted,
   userStillNeedsDriver,
   type DeliveryStop,
   type OpenDriverStop,
 } from '@local2hand/shared';
 import './admin';
-import { callerCanDrive, callerIsAdmin } from './auth';
+import { callerCanDrive, callerIsPurgeAdmin } from './auth';
 import { readOrderId } from './slipImage';
 import { deliveryOtpMatches, generateDeliveryOtp, hashDeliveryOtp } from './services/deliveryOtp';
 import { readStops, readTripPlan, type TripPlan } from './services/tripPlan';
@@ -151,11 +156,59 @@ function writeDriverGrants(input: {
   }
 }
 
+function readBranchId(data: unknown): string {
+  if (!data || typeof data !== 'object') throw new HttpsError('invalid-argument', 'ข้อมูลไม่ครบ');
+  const branchId = (data as { branchId?: unknown }).branchId;
+  if (typeof branchId !== 'string' || !BRANCH_SLUG.test(branchId)) {
+    throw new HttpsError('invalid-argument', 'ระบุสาขาของรอบรถ');
+  }
+  return branchId;
+}
+
+function orderBranchId(data: DocumentData | undefined): string | null {
+  return typeof data?.branchId === 'string' && data.branchId ? data.branchId : null;
+}
+
+async function dispatcherFor(uid: string, token: object | undefined, branchId: string): Promise<void> {
+  const snap = await getFirestore().collection(collectionNames.users).doc(uid).get();
+  const roles = snap.get('roles');
+  const list = Array.isArray(roles) ? roles : [];
+  const allowed = canDispatchBranch({
+    isHqAdmin: await callerIsPurgeAdmin(uid, token),
+    isStaff: list.includes('staff'),
+    isBranchAdmin: list.includes('branch_admin'),
+    assignedBranchId: typeof snap.get('assignedBranchId') === 'string' ? snap.get('assignedBranchId') as string : null,
+    branchId,
+  });
+  if (!allowed) throw new HttpsError('permission-denied', 'จัดรอบรถได้เฉพาะสาขาของตัวเอง');
+}
+
+async function assertCrewOnBranch(
+  tx: Transaction,
+  db: Firestore,
+  uid: string,
+  token: object | undefined,
+  tripBranchId: string,
+  orderBranchIds: readonly (string | null)[],
+  driverId: string,
+): Promise<void> {
+  const driverSnap = await tx.get(db.collection(collectionNames.users).doc(driverId));
+  const roles = driverSnap.get('roles');
+  const decision = deliveryTripBranchDecision({
+    branchId: tripBranchId,
+    orderBranchIds,
+    driverAssignedBranchId: typeof driverSnap.get('assignedBranchId') === 'string'
+      ? driverSnap.get('assignedBranchId') as string
+      : null,
+    driverIsHqAdmin: await callerIsPurgeAdmin(uid, token) || (Array.isArray(roles) && roles.includes('admin')),
+  });
+  if (!decision.ok) throw new HttpsError('permission-denied', decision.message);
+}
+
 export const createOrUpdateDeliveryTrip = onCall(callOptions, async (request) => {
   const uid = requireUid(request.auth?.uid);
-  if (!(await callerIsAdmin(uid, request.auth?.token))) {
-    throw new HttpsError('permission-denied', 'เฉพาะแอดมินหรือพนักงาน');
-  }
+  const branchId = readBranchId(request.data);
+  await dispatcherFor(uid, request.auth?.token, branchId);
   const parsed = readTripPlan(request.data);
   if (!parsed.ok) throw new HttpsError('invalid-argument', parsed.message);
   const plan: TripPlan = parsed.plan;
@@ -200,6 +253,9 @@ export const createOrUpdateDeliveryTrip = onCall(callOptions, async (request) =>
     if (!driverSnap.exists || !Array.isArray(roles) || (!roles.includes('driver') && !roles.includes('admin'))) {
       throw new HttpsError('failed-precondition', 'คนขับต้องมีบทบาท driver หรือ admin');
     }
+    if (tripSnap.exists && textId(tripSnap.get('branchId')) && textId(tripSnap.get('branchId')) !== branchId) {
+      throw new HttpsError('failed-precondition', 'ย้ายรอบรถข้ามสาขาไม่ได้');
+    }
 
     const orders = new Map<string, DocumentData>();
     for (const orderId of plan.orderIds) {
@@ -217,6 +273,15 @@ export const createOrUpdateDeliveryTrip = onCall(callOptions, async (request) =>
       }
       orders.set(orderId, data);
     }
+    const crew = deliveryTripBranchDecision({
+      branchId,
+      orderBranchIds: plan.orderIds.map((orderId) => orderBranchId(orders.get(orderId))),
+      driverAssignedBranchId: typeof driverSnap.get('assignedBranchId') === 'string'
+        ? driverSnap.get('assignedBranchId') as string
+        : null,
+      driverIsHqAdmin: roles.includes('admin'),
+    });
+    if (!crew.ok) throw new HttpsError('failed-precondition', crew.message);
     for (const orderId of removedIds) {
       const snap = orderSnaps.get(orderId);
       if (!snap?.exists || snap.get('deliveryTripId') !== tripRef.id) continue;
@@ -258,6 +323,7 @@ export const createOrUpdateDeliveryTrip = onCall(callOptions, async (request) =>
     const nowIso = new Date().toISOString();
     const createdAt = tripSnap.exists && typeof tripSnap.get('createdAt') === 'string' ? tripSnap.get('createdAt') : nowIso;
     tx.set(tripRef, {
+      branchId,
       driverId: plan.driverId,
       tripDate: plan.tripDate,
       vehiclePlate: plan.vehiclePlate,
@@ -316,6 +382,15 @@ export const startDeliveryTrip = onCall(callOptions, async (request) => {
     const trip = await tx.get(tripRef);
     if (!trip.exists) throw new HttpsError('not-found', 'ไม่พบทริป');
     await assertAssignedDriver(uid, request.auth?.token, textId(trip.get('driverId')));
+    const orderIds = Array.isArray(trip.get('orderIds'))
+      ? trip.get('orderIds').filter((id: unknown): id is string => typeof id === 'string')
+      : [];
+    const orderBranchIds: (string | null)[] = [];
+    for (const orderId of orderIds) {
+      const order = await tx.get(db.collection(collectionNames.orders).doc(orderId));
+      orderBranchIds.push(orderBranchId(order.data()));
+    }
+    await assertCrewOnBranch(tx, db, uid, request.auth?.token, textId(trip.get('branchId')), orderBranchIds, textId(trip.get('driverId')));
     const status = trip.get('status');
     if (status === 'IN_PROGRESS') return;
     if (status !== 'PLANNED') throw new HttpsError('failed-precondition', 'เริ่มงานได้เฉพาะรอบที่ยังไม่ออกวิ่ง');
@@ -345,6 +420,7 @@ export const confirmPickup = onCall(callOptions, async (request) => {
   await db.runTransaction(async (tx) => {
     const { tripRef, orderRef, trip, order } = await loadTripOrder(tx, db, tripId, orderId);
     await assertAssignedDriver(uid, request.auth?.token, textId(trip.get('driverId')));
+    await assertCrewOnBranch(tx, db, uid, request.auth?.token, textId(trip.get('branchId')), [orderBranchId(order.data())], textId(trip.get('driverId')));
     if (trip.get('status') !== 'IN_PROGRESS') throw new HttpsError('failed-precondition', 'กดเริ่มวิ่งงานก่อนรับของ');
     if (order.get('status') !== 'ASSIGNED_TRIP') throw new HttpsError('failed-precondition', 'รับของได้เฉพาะออเดอร์ที่จัดรอบแล้ว');
     const stops = readStops(trip.get('stops'));
@@ -379,6 +455,7 @@ export const rejectPickup = onCall(callOptions, async (request) => {
     const { tripRef, orderRef, trip, order } = await loadTripOrder(tx, db, tripId, orderId);
     const driverId = textId(trip.get('driverId'));
     await assertAssignedDriver(uid, request.auth?.token, driverId);
+    await assertCrewOnBranch(tx, db, uid, request.auth?.token, textId(trip.get('branchId')), [orderBranchId(order.data())], driverId);
     if (trip.get('status') !== 'IN_PROGRESS') throw new HttpsError('failed-precondition', 'กดเริ่มวิ่งงานก่อน');
     if (order.get('status') !== 'ASSIGNED_TRIP') throw new HttpsError('failed-precondition', 'ปฏิเสธรับของได้ก่อนปิดงานรับของ');
     const stops = readStops(trip.get('stops'));
@@ -435,6 +512,7 @@ export const confirmDeliveryPod = onCall(callOptions, async (request) => {
     const rulesSnap = await tx.get(db.doc(businessRulesPath()));
     const driverId = textId(trip.get('driverId'));
     await assertAssignedDriver(uid, request.auth?.token, driverId);
+    await assertCrewOnBranch(tx, db, uid, request.auth?.token, textId(trip.get('branchId')), [orderBranchId(order.data())], driverId);
     if (trip.get('status') !== 'IN_PROGRESS') throw new HttpsError('failed-precondition', 'รอบรถนี้ยังไม่พร้อมส่งมอบ');
     if (order.get('status') !== 'PICKED_UP') throw new HttpsError('failed-precondition', 'ส่งมอบได้หลังรับของแล้ว');
     const attempts = typeof order.get('deliveryOtpAttempts') === 'number' ? order.get('deliveryOtpAttempts') : 0;
@@ -468,6 +546,7 @@ export const confirmDeliveryPod = onCall(callOptions, async (request) => {
       profiles.set(userId, Array.isArray(ids) ? ids.filter((id: unknown): id is string => typeof id === 'string') : []);
     }
     const otherStops = (await driverTripStops(tx, db, driverId)).filter((stop) => stop.tripId !== tripId);
+    const sellerPublic = await tx.get(db.collection(collectionNames.users).doc(sellerId));
     const claimDeadlineAt = claimDeadlineFromDelivery(
       nowIso,
       parseBusinessRules(rulesSnap.data()).claimWindowHours,
@@ -483,6 +562,12 @@ export const confirmDeliveryPod = onCall(callOptions, async (request) => {
       updatedAt: nowIso,
     });
     tx.delete(db.doc(deliveryOtpPath(orderId)));
+    if (sellerPublic.exists) {
+      tx.set(sellerPublic.ref, {
+        sellerStats: recordCompletedSale(readSellerStats(sellerPublic.get('sellerStats'))),
+        updatedAt: nowIso,
+      }, { merge: true });
+    }
     writeDriverGrants({
       tx,
       db,

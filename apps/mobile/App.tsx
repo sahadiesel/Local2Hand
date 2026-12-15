@@ -16,6 +16,7 @@ import { OrdersScreen } from './src/screens/OrdersScreen';
 import { OrderDetailScreen } from './src/screens/OrderDetailScreen';
 import { SellScreen } from './src/screens/SellScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
+import { SupportScreen } from './src/screens/SupportScreen';
 import { PrivateProfileScreen } from './src/screens/PrivateProfileScreen';
 import { DriverTripsScreen } from './src/screens/DriverTripsScreen';
 import { DriverStopDetailScreen } from './src/screens/DriverStopDetailScreen';
@@ -54,9 +55,10 @@ function FeedNavigator() {
 function OrdersNavigator() {
   return (
     <OrdersStack.Navigator>
-      <OrdersStack.Screen name="OrdersHome" component={OrdersScreen} options={{ title: 'รายการสั่งซื้อ' }} />
+      <OrdersStack.Screen name="OrdersHome" component={OrdersScreen} options={{ title: 'รายการของฉัน' }} />
       <OrdersStack.Screen name="OrderDetail" component={OrderDetailScreen} options={{ title: 'ประวัติการซื้อขาย' }} />
       <OrdersStack.Screen name="Checkout" component={CheckoutScreen} options={{ title: 'ชำระเงิน' }} />
+      <OrdersStack.Screen name="Support" component={SupportScreen} options={{ title: 'ติดต่อ Local2Hand' }} />
     </OrdersStack.Navigator>
   );
 }
@@ -75,6 +77,7 @@ function ProfileNavigator() {
     <ProfileStack.Navigator>
       <ProfileStack.Screen name="ProfileHome" component={ProfileScreen} options={{ title: 'โปรไฟล์ของฉัน' }} />
       <ProfileStack.Screen name="PrivateProfile" component={PrivateProfileScreen} options={{ title: 'ข้อมูลส่วนตัว' }} />
+      <ProfileStack.Screen name="Support" component={SupportScreen} options={{ title: 'ติดต่อ Local2Hand' }} />
     </ProfileStack.Navigator>
   );
 }
@@ -114,7 +117,7 @@ function Home() {
         })}
       >
         <Tab.Screen name="Feed" component={FeedNavigator} options={{ title: 'ฟีดซื้อของ', headerShown: false }} />
-        <Tab.Screen name="Orders" component={OrdersNavigator} options={{ title: 'รายการสั่งซื้อ', headerShown: false }} />
+        <Tab.Screen name="Orders" component={OrdersNavigator} options={{ title: 'รายการของฉัน', headerShown: false }} />
         <Tab.Screen name="Sell" component={SellScreen} options={{ title: 'ลงขายสินค้า' }} />
         {showDriver ? (
           <Tab.Screen name="Driver" component={DriverNavigator} options={{ title: 'โหมดคนขับ EV', headerShown: false }} />

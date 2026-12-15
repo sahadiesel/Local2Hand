@@ -6,6 +6,7 @@ import {
   buyerRefundDue,
   collectionNames,
   inspectText,
+  headquartersFinanceDenial,
   kshopDayPayIn,
   payoutAmount,
   payoutReceiptDrafts,
@@ -42,8 +43,19 @@ function money(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
+function storedBranchId(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
 async function requireFinanceAdmin(uid: string, token: object | undefined): Promise<void> {
-  if (!(await callerIsPurgeAdmin(uid, token))) throw new HttpsError('permission-denied', 'เฉพาะแอดมิน');
+  const isHqAdmin = await callerIsPurgeAdmin(uid, token);
+  const snap = await getFirestore().collection(collectionNames.users).doc(uid).get();
+  const roles = snap.get('roles');
+  const denial = headquartersFinanceDenial({
+    isHqAdmin,
+    isBranchAdmin: Array.isArray(roles) && roles.includes('branch_admin'),
+  });
+  if (denial) throw new HttpsError('permission-denied', denial);
 }
 
 function factsFrom(id: string, data: DocumentData): PayoutOrderFacts {
@@ -52,6 +64,7 @@ function factsFrom(id: string, data: DocumentData): PayoutOrderFacts {
     orderId: id,
     buyerId: text(data.buyerId),
     sellerId: text(data.sellerId),
+    branchId: storedBranchId(data.branchId),
     status: text(data.status),
     claimStatus: claim.status,
     itemPrice: money(data.itemPrice),
@@ -91,17 +104,20 @@ export const createDailyPayoutBatch = onCall(callOptions, async (request) => {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const snap = await db.collection(collectionNames.orders).where('status', '==', 'DELIVERED').get();
-  const grouped = new Map<string, string[]>();
+  const grouped = new Map<string, { sellerId: string; branchId: string | null; orderIds: string[] }>();
   for (const doc of snap.docs) {
     const facts = factsFrom(doc.id, doc.data());
     if (payoutAmount(facts, nowMs) === null) continue;
-    const list = grouped.get(facts.sellerId) ?? [];
-    if (list.length >= BATCH_LIMIT) continue;
-    list.push(doc.id);
-    grouped.set(facts.sellerId, list);
+    const branchId = facts.branchId ?? null;
+    const key = `${facts.sellerId}\u0000${branchId ?? ''}`;
+    const group = grouped.get(key) ?? { sellerId: facts.sellerId, branchId, orderIds: [] };
+    if (group.orderIds.length >= BATCH_LIMIT) continue;
+    group.orderIds.push(doc.id);
+    grouped.set(key, group);
   }
-  const batches: { batchId: string; sellerId: string; netAmount: number; orderCount: number; qrReady: boolean }[] = [];
-  for (const [sellerId, orderIds] of grouped) {
+  const batches: { batchId: string; sellerId: string; branchId: string | null; netAmount: number; orderCount: number; qrReady: boolean }[] = [];
+  for (const group of grouped.values()) {
+    const { sellerId, branchId, orderIds } = group;
     const created = await db.runTransaction(async (tx) => {
       const profile = await tx.get(db.doc(privateProfilePath(sellerId)));
       const orders: DocumentSnapshot[] = [];
@@ -114,6 +130,7 @@ export const createDailyPayoutBatch = onCall(callOptions, async (request) => {
         const facts = factsFrom(order.id, order.data() ?? {});
         const amount = payoutAmount(facts, nowMs);
         if (amount === null || facts.sellerId !== sellerId) continue;
+        if ((facts.branchId ?? null) !== branchId) continue;
         lines.push({ id: order.id, amount });
       }
       if (lines.length === 0) return null;
@@ -132,6 +149,7 @@ export const createDailyPayoutBatch = onCall(callOptions, async (request) => {
       tx.set(batchRef, {
         serviceDate,
         sellerId,
+        branchId,
         orderIds: lines.map((line) => line.id),
         netAmount,
         qrPayload,
@@ -147,7 +165,7 @@ export const createDailyPayoutBatch = onCall(callOptions, async (request) => {
           updatedAt: nowIso,
         });
       }
-      return { batchId: batchRef.id, sellerId, netAmount, orderCount: lines.length, qrReady: qrPayload !== null };
+      return { batchId: batchRef.id, sellerId, branchId, netAmount, orderCount: lines.length, qrReady: qrPayload !== null };
     });
     if (created) batches.push(created);
   }
@@ -215,8 +233,10 @@ export const confirmSellerPayout = onCall(callOptions, async (request) => {
       });
       const party = { buyerId: text(data.buyerId), sellerId: text(data.sellerId) };
       const createdAt = typeof sellerLedger.get('createdAt') === 'string' ? sellerLedger.get('createdAt') : nowIso;
+      const branchId = storedBranchId(data.branchId);
       tx.set(sellerLedger.ref, {
         orderId: row.orderId,
+        branchId,
         ...party,
         type: 'SELLER_PAYABLE',
         amount: 0,
@@ -228,6 +248,7 @@ export const confirmSellerPayout = onCall(callOptions, async (request) => {
       }, { merge: true });
       tx.set(ledgerRef(db, row.orderId, 'pay_out'), {
         orderId: row.orderId,
+        branchId,
         ...party,
         type: 'PAY_OUT',
         amount: row.amount,
@@ -267,13 +288,15 @@ export const confirmBuyerRefund = onCall(callOptions, async (request) => {
     if (due === null) throw new HttpsError('failed-precondition', 'ออเดอร์นี้ไม่มีเงินที่ต้องคืนผู้ซื้อ');
     const data = order.data() ?? {};
     const party = { buyerId: text(data.buyerId), sellerId: text(data.sellerId) };
+    const branchId = facts.branchId ?? null;
     tx.update(orderRef, { buyerRefundSlipUrl, refundedAt: nowIso, updatedAt: nowIso });
     if (refundLedger.exists) {
-      tx.set(refundLedger.ref, { amount: 0, status: 'SETTLED', updatedAt: nowIso }, { merge: true });
+      tx.set(refundLedger.ref, { amount: 0, status: 'SETTLED', branchId, updatedAt: nowIso }, { merge: true });
     }
-    if (facts.status === 'PICKUP_REJECTED' || facts.claimStatus === 'RESOLVED_RETURN') {
+    if (facts.status === 'PICKUP_REJECTED' || facts.status === 'CANCELLED_BY_BUYER' || facts.claimStatus === 'RESOLVED_RETURN') {
       tx.set(sellerLedger.ref, {
         orderId,
+        branchId,
         ...party,
         type: 'SELLER_PAYABLE',
         amount: 0,
@@ -286,6 +309,7 @@ export const confirmBuyerRefund = onCall(callOptions, async (request) => {
     }
     tx.set(ledgerRef(db, orderId, 'refund'), {
       orderId,
+      branchId,
       ...party,
       type: 'REFUND',
       amount: due,

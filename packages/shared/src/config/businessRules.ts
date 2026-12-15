@@ -32,6 +32,13 @@ export interface BusinessRules {
     taxId: string;
     footerNote: string;
   };
+  /** Public support channel shown in the app. Not a member's private phone. */
+  platformContact: {
+    phone: string;
+    lineOaId: string;
+    lineOaUrl: string;
+    supportHours: string;
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -58,6 +65,14 @@ function claimHours(value: unknown, fallback: number): number {
   return value;
 }
 
+/** LINE OA links are public https URLs. Anything else is treated as unset. */
+function httpsOrEmpty(value: unknown, max: number): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('https://') || trimmed.length > max) return '';
+  return trimmed;
+}
+
 function readQrPayload(value: unknown): string {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -75,6 +90,7 @@ export function parseBusinessRules(input: unknown): BusinessRules {
   const size = asRecord(data.sizeSurchargeThb);
   const kshop = asRecord(data.kshop);
   const issuer = asRecord(data.receiptIssuer);
+  const contact = asRecord(data.platformContact);
   let commissionRate = businessRules.commissionRate;
   if (typeof data.commissionRate === 'number' && Number.isFinite(data.commissionRate) && data.commissionRate >= 0) {
     if (data.commissionRate > 1 && data.commissionRate <= 100) commissionRate = data.commissionRate / 100;
@@ -109,6 +125,12 @@ export function parseBusinessRules(input: unknown): BusinessRules {
       taxId: clipped(issuer.taxId, 20),
       footerNote: clipped(issuer.footerNote, 300),
     },
+    platformContact: {
+      phone: clipped(contact.phone, 40),
+      lineOaId: clipped(contact.lineOaId, 64),
+      lineOaUrl: httpsOrEmpty(contact.lineOaUrl, 300),
+      supportHours: clipped(contact.supportHours, 120),
+    },
   };
 }
 
@@ -140,5 +162,11 @@ export const businessRules: BusinessRules = {
     phone: '',
     taxId: '',
     footerNote: '',
+  },
+  platformContact: {
+    phone: '',
+    lineOaId: '',
+    lineOaUrl: '',
+    supportHours: '',
   },
 };

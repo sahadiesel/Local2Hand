@@ -57,6 +57,7 @@ export async function openReceiptBook(
         number,
         kind: draft.kind,
         orderId: draft.orderId,
+        branchId: draft.branchId,
         targetUid: draft.targetUid,
         lines: draft.lines,
         total: draft.total,

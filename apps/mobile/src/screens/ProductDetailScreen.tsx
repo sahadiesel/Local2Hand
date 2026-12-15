@@ -6,7 +6,9 @@ import { collection, doc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { inspectDisplayName, inspectText, type Product, type ProductQuestion } from '@local2hand/shared';
 import { useAuth } from '../auth/AuthContext';
+import { SellerTrust } from '../components/SellerTrust';
 import { Notice, PrimaryButton } from '../components/ui';
+import { useSellerStats } from '../lib/sellerStats';
 import { callableMessage, functions, requireDb } from '../firebase/client';
 import { CONDITION_LABEL, SIZE_LABEL, baht } from '../lib/catalog';
 import { colors, space } from '../theme';
@@ -52,6 +54,7 @@ export function ProductDetailScreen() {
 
   const isSeller = Boolean(user && product && product.sellerId === user.uid);
   const needsDisplayName = inspectDisplayName(profile?.displayName ?? '') !== null;
+  const sellerStats = useSellerStats(product ? [product.sellerId] : []);
   const questionWarning = contactHint(question);
   const replyWarning = contactHint(reply);
 
@@ -109,6 +112,7 @@ export function ProductDetailScreen() {
       {product.photoUrls[0] ? <Image source={{ uri: product.photoUrls[0] }} style={styles.hero} /> : null}
       <Text style={styles.title}>{product.title}</Text>
       <Text style={styles.price}>{baht(product.price)}</Text>
+      <SellerTrust stats={sellerStats[product.sellerId]} />
       <Text style={styles.meta}>
         {CONDITION_LABEL[product.condition]} · {SIZE_LABEL[product.size]} · {product.category}
       </Text>

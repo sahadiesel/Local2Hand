@@ -66,4 +66,24 @@ describe('parseBusinessRules', () => {
     expect(parseBusinessRules({ claimWindowHours: 0, receiptIssuer: { name: '  ' } }).claimWindowHours).toBe(24);
     expect(parseBusinessRules({ claimWindowHours: 0, receiptIssuer: { name: '  ' } }).receiptIssuer.name).toBe('Local2Hand');
   });
+
+  it('reads the public platform contact and drops a LINE link that is not https', () => {
+    expect(businessRules.platformContact).toEqual({ phone: '', lineOaId: '', lineOaUrl: '', supportHours: '' });
+    const parsed = parseBusinessRules({
+      platformContact: {
+        phone: ' 081-234-5678 ',
+        lineOaId: ' @local2hand ',
+        lineOaUrl: ' https://line.me/R/ti/p/@local2hand ',
+        supportHours: 'ทุกวัน 09:00–18:00',
+      },
+    });
+    expect(parsed.platformContact).toEqual({
+      phone: '081-234-5678',
+      lineOaId: '@local2hand',
+      lineOaUrl: 'https://line.me/R/ti/p/@local2hand',
+      supportHours: 'ทุกวัน 09:00–18:00',
+    });
+    expect(parseBusinessRules({ platformContact: { lineOaUrl: 'http://line.me/evil' } }).platformContact.lineOaUrl).toBe('');
+    expect(parseBusinessRules({ platformContact: { lineOaUrl: `https://line.me/${'a'.repeat(300)}` } }).platformContact.lineOaUrl).toBe('');
+  });
 });

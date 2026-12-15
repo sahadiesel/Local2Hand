@@ -1,6 +1,6 @@
 /** Firestore shapes shared by the app, admin dashboard, and Cloud Functions. */
 
-export type UserRole = 'buyer' | 'seller' | 'driver' | 'staff' | 'admin';
+export type UserRole = 'buyer' | 'seller' | 'driver' | 'staff' | 'admin' | 'branch_admin';
 
 /** Firebase Auth email that is a super admin even without a custom claim. `email_verified` is not required. */
 export const SUPER_ADMIN_EMAIL = 'sahadiesel@gmail.com';
@@ -26,7 +26,7 @@ export function emptyVerificationDocs(): VerificationDocs {
 
 /** Buyer/seller toggles from the mobile app. Privileged roles already on the profile stay put. */
 export function mergeSelfServiceRoles(current: readonly UserRole[], buyer: boolean, seller: boolean): UserRole[] {
-  const next: UserRole[] = current.filter((role) => role === 'admin' || role === 'staff' || role === 'driver');
+  const next: UserRole[] = current.filter((role) => role === 'admin' || role === 'staff' || role === 'driver' || role === 'branch_admin');
   if (buyer) next.push('buyer');
   if (seller) next.push('seller');
   return next;
@@ -52,16 +52,30 @@ export interface BankAccount {
 }
 
 /** `users/{uid}` — public profile. Contact details do not live here. */
+/** Trust totals on `users/{uid}`. Cloud Functions are the only writers. */
+export interface SellerStats {
+  completedSalesCount: number;
+  claimCount: number;
+  reviewCount: number;
+  averageRating: number;
+}
+
 export interface UserPublicProfile {
   displayName: string;
   avatarUrl: string | null;
   roles: UserRole[];
   rating: number;
+  /** Absent until the first completed sale, claim decision, or review. */
+  sellerStats?: SellerStats | null;
   verificationStatus: VerificationStatus | null;
   /** ISO time of the latest operator approve / reject / suspend. */
   verificationReviewedAt: string | null;
   /** Append-only log of operator decisions. Members do not write this. */
   verificationHistory: VerificationReviewEvent[];
+  /** Branch a `branch_admin` or `driver` is posted to. Cloud Functions write this. */
+  assignedBranchId: string | null;
+  /** Home branch for a later feed. Null until migration or Phase 6B. */
+  branchId: string | null;
   createdAt: string;
 }
 
@@ -144,7 +158,7 @@ export function readPrivateProfile(data: unknown): PrivateProfileRecord {
 
 export type ItemCondition = 'NEW' | 'USED';
 export type ItemSize = 'S' | 'M' | 'L';
-export type ProductStatus = 'PENDING_APPROVAL' | 'ACTIVE' | 'RESERVED' | 'SOLD' | 'REMOVED' | 'REJECTED';
+export type ProductStatus = 'PENDING_APPROVAL' | 'ACTIVE' | 'RESERVED' | 'SOLD' | 'REMOVED' | 'REJECTED' | 'CANCELLED_BY_SELLER';
 
 /** `products/{productId}` — no phone, exact address, bank account, or exact coordinates. */
 export interface Product {
@@ -165,6 +179,10 @@ export interface Product {
   reservedUntil: string | null;
   /** Set when an admin purge clears `photoUrls`. Sellers cannot set this. */
   imagesPurgedAt: string | null;
+  /** Null until migration or Phase 6B. Clients cannot set it. */
+  branchId?: string | null;
+  /** Set by `cancelMyProductListing`. */
+  listingCancelReason?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -193,6 +211,7 @@ export type OrderStatus =
   | 'DISPUTED'
   | 'SETTLED'
   | 'CANCELLED'
+  | 'CANCELLED_BY_BUYER'
   | 'REFUNDED';
 
 /** Seller's pickup window after payment. No buyer phone or address. */
@@ -252,6 +271,11 @@ export interface Order {
   buyerRefundSlipUrl: string | null;
   refundedAt: string | null;
   imagesPurgedAt: string | null;
+  /** Null until migration or Phase 6B. */
+  branchId?: string | null;
+  /** Full amount headquarters should refund after a buyer cancel before pickup. */
+  buyerRefundAmount?: number | null;
+  buyerCancelReason?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -307,6 +331,8 @@ export interface DeliveryTrip {
   stops: DeliveryStop[];
   pod: DeliveryPod;
   imagesPurgedAt: string | null;
+  /** Null until migration or Phase 6B. */
+  branchId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -330,6 +356,8 @@ export interface LedgerEntry {
   transRef: string;
   /** How an admin closed a seller return-fee receivable. */
   settledVia?: 'PAID' | 'DEDUCTED';
+  /** Copied from the source order. Null on lines written before Phase 6C. */
+  branchId?: string | null;
   createdAt: string;
 }
 
@@ -346,10 +374,12 @@ export interface UsedSlip {
 
 export type PayoutBatchStatus = 'PENDING' | 'PAID';
 
-/** `payout_batches/{batchId}` — one seller's payout after the claim window. */
+/** `payout_batches/{batchId}` — one seller's payout after the claim window, for one branch. */
 export interface PayoutBatch {
   serviceDate: string;
   sellerId: string;
+  /** Copied from the orders in this batch. A batch does not mix branches. */
+  branchId?: string | null;
   orderIds: string[];
   netAmount: number;
   /** PromptPay payload with `netAmount` locked in tag 54. Null when the seller has no PromptPay id. */
@@ -382,6 +412,8 @@ export interface Receipt {
   number: string;
   kind: ReceiptKind;
   orderId: string;
+  /** Copied from the source order. Null on receipts issued before Phase 6C. */
+  branchId?: string | null;
   targetUid: string;
   lines: ReceiptLine[];
   total: number;
@@ -403,6 +435,45 @@ export interface KShopReconciliation {
   updatedAt: string;
 }
 
+export const SUPPORT_CATEGORIES = ['GENERAL', 'ORDER_PAYMENT', 'EV_DELIVERY', 'APP_ISSUE'] as const;
+export type SupportCategory = (typeof SUPPORT_CATEGORIES)[number];
+
+export const SUPPORT_TICKET_STATUSES = ['OPEN', 'IN_PROGRESS', 'RESOLVED'] as const;
+export type SupportTicketStatus = (typeof SUPPORT_TICKET_STATUSES)[number];
+
+/** Statuses an admin may set when replying. `OPEN` stays the create-only status. */
+export const SUPPORT_REPLY_STATUSES = ['IN_PROGRESS', 'RESOLVED'] as const;
+export type SupportReplyStatus = (typeof SUPPORT_REPLY_STATUSES)[number];
+
+/** `support_tickets/{ticketId}` — clients cannot write this collection. */
+export interface SupportTicket {
+  uid: string;
+  role: UserRole;
+  category: SupportCategory;
+  orderId: string | null;
+  subject: string;
+  message: string;
+  attachmentUrls: string[];
+  /** Null until migration or Phase 6B. */
+  branchId?: string | null;
+  status: SupportTicketStatus;
+  adminReply: string | null;
+  repliedAt: string | null;
+  createdAt: string;
+}
+
+/** `reviews/{orderId}` — one review per delivered order. Clients cannot write it. */
+export interface SellerReview {
+  orderId: string;
+  productId: string;
+  buyerUid: string;
+  sellerUid: string;
+  branchId: string | null;
+  rating: number;
+  comment: string;
+  createdAt: string;
+}
+
 export const collectionNames = {
   users: 'users',
   products: 'products',
@@ -413,13 +484,47 @@ export const collectionNames = {
   payoutBatches: 'payout_batches',
   receipts: 'receipts',
   kshopReconciliations: 'kshop_reconciliations',
+  supportTickets: 'support_tickets',
+  reviews: 'reviews',
+  branches: 'branches',
+  monthlyExpenses: 'monthly_expenses',
+  systemBackups: 'system_backups',
   appConfig: 'app_config',
 } as const;
+
+export const EXPENSE_CATEGORIES = ['EV_ELECTRICITY', 'DRIVER_WAGE', 'SLIPOK_API', 'MARKETING', 'RENT_UTILITIES', 'OTHER'] as const;
+export type ExpenseCategory = (typeof EXPENSE_CATEGORIES)[number];
+export const HQ_COST_BRANCH_ID = 'HQ';
+
+/** `monthly_expenses/{expenseId}` — headquarters cost. Clients cannot write it. */
+export interface MonthlyExpense {
+  month: string;
+  branchId: string;
+  category: ExpenseCategory;
+  title: string;
+  amount: number;
+  note: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export type BackupStatus = 'SUCCESS' | 'FAILED';
+export type BackupTrigger = 'SCHEDULED' | 'MANUAL';
+
+/** `system_backups/{backupId}` — one Firestore export attempt. Clients cannot write it. */
+export interface SystemBackup {
+  status: BackupStatus;
+  outputUriPrefix: string | null;
+  collections: string[];
+  triggeredBy: BackupTrigger;
+  errorMessage: string | null;
+  createdAt: string;
+}
 
 export const BUSINESS_RULES_DOC_ID = 'business_rules';
 export const RECEIPT_SEQUENCES_DOC_ID = 'receipt_sequences';
 
-/** Twelve paths. Private profile and Q&A sit under a parent. `app_config/business_rules` is the live rate card. */
+/** Seventeen paths. Private profile and Q&A sit under a parent. `app_config/business_rules` is the live rate card. */
 export const CORE_COLLECTION_PATHS = [
   'users/{uid}',
   'users/{uid}/private/profile',
@@ -433,6 +538,11 @@ export const CORE_COLLECTION_PATHS = [
   'receipts/{receiptId}',
   'kshop_reconciliations/{day}',
   'app_config/business_rules',
+  'support_tickets/{ticketId}',
+  'reviews/{reviewId}',
+  'branches/{branchId}',
+  'monthly_expenses/{expenseId}',
+  'system_backups/{backupId}',
 ] as const;
 
 export function privateProfilePath(uid: string): string {
@@ -445,6 +555,18 @@ export function productQuestionPath(productId: string, questionId: string): stri
 
 export function businessRulesPath(): string {
   return `${collectionNames.appConfig}/${BUSINESS_RULES_DOC_ID}`;
+}
+
+export function supportTicketPath(ticketId: string): string {
+  return `${collectionNames.supportTickets}/${ticketId}`;
+}
+
+export function reviewPath(orderId: string): string {
+  return `${collectionNames.reviews}/${orderId}`;
+}
+
+export function branchPath(branchId: string): string {
+  return `${collectionNames.branches}/${branchId}`;
 }
 
 export function receiptSequencesPath(): string {

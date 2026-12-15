@@ -1,54 +1,102 @@
 import { useEffect, useState } from 'react';
-import { collection, getDocs, query, where } from 'firebase/firestore';
+import { collection, doc, getDocs, onSnapshot, query, where } from 'firebase/firestore';
 import {
   BUSINESS_RULES_DOC_ID,
   businessRules as fallbackRules,
   collectionNames,
+  compareBranches,
   parseBusinessRules,
+  scoreBranchScope,
+  type BranchComparisonRow,
+  type BranchPerformance,
   type BusinessRules,
-  type UserRole,
 } from '@local2hand/shared';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { useAdminAuth } from '../auth';
 import { db } from '../firebase';
-import { ROLE_LABEL } from '../lib/labels';
+import { useHqBranch, useOperationalBranch } from '../hqBranch';
+import { baht } from '../lib/labels';
 
-const ROLE_ORDER: UserRole[] = ['buyer', 'seller', 'driver', 'staff', 'admin'];
+const EMPTY: BranchPerformance = {
+  branchId: null,
+  buyers: 0,
+  sellers: 0,
+  drivers: 0,
+  branchAdmins: 0,
+  activeProducts: 0,
+  successfulOrders: 0,
+  claimCases: 0,
+  gmv: 0,
+  platformRevenue: 0,
+};
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function money(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function claimStatusOf(value: unknown): string {
+  if (!value || typeof value !== 'object') return 'NONE';
+  const status = (value as { status?: unknown }).status;
+  return typeof status === 'string' ? status : 'NONE';
+}
 
 export function DashboardPage() {
-  const [roleCounts, setRoleCounts] = useState<Record<UserRole, number>>({
-    buyer: 0, seller: 0, driver: 0, staff: 0, admin: 0,
-  });
+  const { branchScope, pricing } = useAdminAuth();
+  const operational = useOperationalBranch();
+  const { branches, branchName } = useHqBranch();
+  const [score, setScore] = useState<BranchPerformance>(EMPTY);
   const [pendingUsers, setPendingUsers] = useState(0);
   const [pendingProducts, setPendingProducts] = useState(0);
+  const [comparison, setComparison] = useState<BranchComparisonRow[]>([]);
   const [rules, setRules] = useState<BusinessRules>(fallbackRules);
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!db) return undefined;
+    if (!db || operational === '') return undefined;
     const database = db;
     let cancelled = false;
     async function load() {
       try {
-        const users = await getDocs(collection(database, collectionNames.users));
-        const counts: Record<UserRole, number> = { buyer: 0, seller: 0, driver: 0, staff: 0, admin: 0 };
-        let pending = 0;
-        users.forEach((item) => {
-          const roles = item.get('roles');
-          if (Array.isArray(roles)) {
-            for (const role of ROLE_ORDER) {
-              if (roles.includes(role)) counts[role] += 1;
-            }
-          }
-          if (item.get('verificationStatus') === 'PENDING') pending += 1;
-        });
-        const products = await getDocs(query(
-          collection(database, collectionNames.products),
-          where('status', '==', 'PENDING_APPROVAL'),
-        ));
+        const users = await getDocs(operational
+          ? query(collection(database, collectionNames.users), where('branchId', '==', operational))
+          : collection(database, collectionNames.users));
+        const products = await getDocs(operational
+          ? query(collection(database, collectionNames.products), where('branchId', '==', operational))
+          : collection(database, collectionNames.products));
+        const orders = await getDocs(operational
+          ? query(collection(database, collectionNames.orders), where('branchId', '==', operational))
+          : collection(database, collectionNames.orders));
+        const memberFacts = users.docs.map((item) => ({
+          branchId: text(item.get('branchId')) || null,
+          roles: Array.isArray(item.get('roles')) ? item.get('roles').filter((role: unknown): role is string => typeof role === 'string') : [],
+        }));
+        const productFacts = products.docs.map((item) => ({
+          branchId: text(item.get('branchId')) || null,
+          status: text(item.get('status')),
+        }));
+        const orderFacts = orders.docs.map((item) => ({
+          branchId: text(item.get('branchId')) || null,
+          status: text(item.get('status')),
+          claimStatus: claimStatusOf(item.get('claim')),
+          itemPrice: money(item.get('itemPrice')),
+          commission: money(item.get('commission')),
+          deliveryFee: money(item.get('deliveryFee')),
+        }));
+        const next = scoreBranchScope(operational, memberFacts, orderFacts, productFacts);
+        const pendingUserCount = users.docs.filter((item) => item.get('verificationStatus') === 'PENDING').length;
+        const pendingProductCount = products.docs.filter((item) => item.get('status') === 'PENDING_APPROVAL').length;
+        const table = pricing && operational === null
+          ? compareBranches(branches, memberFacts, orderFacts, productFacts)
+          : [];
         if (!cancelled) {
-          setRoleCounts(counts);
-          setPendingUsers(pending);
-          setPendingProducts(products.size);
+          setScore(next);
+          setPendingUsers(pendingUserCount);
+          setPendingProducts(pendingProductCount);
+          setComparison(table);
+          setError('');
         }
       } catch (cause) {
         if (!cancelled) setError(cause instanceof Error ? cause.message : 'โหลดภาพรวมไม่สำเร็จ');
@@ -62,28 +110,87 @@ export function DashboardPage() {
       cancelled = true;
       stop();
     };
-  }, []);
+  }, [branches, operational, pricing]);
+
+  const scopeLabel = operational ? branchName(operational) : 'รวมทุกสาขา (สำนักงานใหญ่)';
 
   return (
     <section className="space-y-6">
-      <h1 className="text-2xl font-bold">ภาพรวม</h1>
+      <div>
+        <h1 className="text-2xl font-bold">ภาพรวม</h1>
+        <p className="mt-1 text-sm text-stone-600">{scopeLabel}</p>
+      </div>
+      {operational === '' || branchScope === '' ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">บัญชียังไม่ได้ผูกสาขา</p> : null}
       {error ? <p className="rounded-xl bg-red-50 p-3 text-red-800">{error}</p> : null}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {ROLE_ORDER.map((role) => (
-          <article key={role} className="rounded-2xl bg-white p-4 shadow-sm">
-            <p className="text-sm text-stone-500">{ROLE_LABEL[role]}</p>
-            <p className="text-3xl font-bold">{roleCounts[role]}</p>
-          </article>
-        ))}
-        <article className="rounded-2xl bg-amber-50 p-4">
-          <p className="text-sm text-amber-800">เอกสารรออนุมัติ</p>
-          <p className="text-3xl font-bold">{pendingUsers}</p>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">ผู้ซื้อ</p>
+          <p className="text-3xl font-bold">{score.buyers}</p>
+        </article>
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">ผู้ขาย</p>
+          <p className="text-3xl font-bold">{score.sellers}</p>
+        </article>
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">สินค้ากำลังขาย</p>
+          <p className="text-3xl font-bold">{score.activeProducts}</p>
+        </article>
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">ออเดอร์สำเร็จ</p>
+          <p className="text-3xl font-bold">{score.successfulOrders}</p>
+        </article>
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">เคสเคลม</p>
+          <p className="text-3xl font-bold">{score.claimCases}</p>
+        </article>
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">ยอดขายรวม (GMV)</p>
+          <p className="text-2xl font-bold">{baht(score.gmv)}</p>
+        </article>
+        <article className="rounded-2xl bg-white p-4 shadow-sm">
+          <p className="text-sm text-stone-500">รายได้ค่าคอม+ค่าส่ง</p>
+          <p className="text-2xl font-bold">{baht(score.platformRevenue)}</p>
         </article>
         <article className="rounded-2xl bg-amber-50 p-4">
-          <p className="text-sm text-amber-800">สินค้ารออนุมัติ</p>
-          <p className="text-3xl font-bold">{pendingProducts}</p>
+          <p className="text-sm text-amber-800">เอกสารรออนุมัติ / สินค้ารออนุมัติ</p>
+          <p className="text-2xl font-bold">{pendingUsers} / {pendingProducts}</p>
         </article>
       </div>
+
+      {pricing && operational === null && comparison.length > 0 ? (
+        <div className="overflow-x-auto rounded-2xl bg-white shadow-sm">
+          <h2 className="px-4 pt-4 font-bold">สรุปผลงานเปรียบเทียบรายสาขา</h2>
+          <table className="mt-2 w-full min-w-[720px] text-left text-sm">
+            <thead className="bg-emerald-50 text-stone-600">
+              <tr>
+                <th className="px-3 py-2">สาขา</th>
+                <th className="px-3 py-2">ประเภท</th>
+                <th className="px-3 py-2">ผู้ซื้อ</th>
+                <th className="px-3 py-2">ผู้ขาย</th>
+                <th className="px-3 py-2">ออเดอร์สำเร็จ</th>
+                <th className="px-3 py-2">เคสเคลม</th>
+                <th className="px-3 py-2">ยอดขายรวม</th>
+                <th className="px-3 py-2">รายได้แพลตฟอร์ม</th>
+              </tr>
+            </thead>
+            <tbody>
+              {comparison.map((row) => (
+                <tr key={row.branchId} className="border-t">
+                  <td className="px-3 py-2 font-semibold">{row.name}</td>
+                  <td className="px-3 py-2">{row.isHeadquarters ? 'สำนักงานใหญ่' : 'สาขา'}</td>
+                  <td className="px-3 py-2">{row.buyers}</td>
+                  <td className="px-3 py-2">{row.sellers}</td>
+                  <td className="px-3 py-2">{row.successfulOrders}</td>
+                  <td className="px-3 py-2">{row.claimCases}</td>
+                  <td className="px-3 py-2">{baht(row.gmv)}</td>
+                  <td className="px-3 py-2">{baht(row.platformRevenue)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
       <article className="rounded-2xl bg-white p-5 shadow-sm">
         <h2 className="font-bold">อัตราและศูนย์กลางปัจจุบัน</h2>
         <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
