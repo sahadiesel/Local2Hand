@@ -10,6 +10,8 @@ import {
   normalizeBranchDraft,
   parseBusinessRules,
   planBranchUpsert,
+  assignBranchIdentity,
+  readBranchNo,
   stampBranchId,
   DEFAULT_BRANCH_ID,
   type Branch,
@@ -63,29 +65,40 @@ export const upsertBranch = onCall(callOptions, async (request) => {
   await requireHq(request.auth?.uid, request.auth?.token);
   const normalized = normalizeBranchDraft(request.data);
   if (!normalized.ok) throw new HttpsError('invalid-argument', normalized.message);
-  const draft = normalized.value;
   const db = getFirestore();
   const now = new Date().toISOString();
-  await db.runTransaction(async (tx) => {
+  const saved = await db.runTransaction(async (tx) => {
     const snap = await tx.get(db.collection(collectionNames.branches));
     const existing = snap.docs.map((item) => ({
       id: item.id,
       isHeadquarters: item.get('isHeadquarters') === true,
+      branchNo: readBranchNo(item.get('branchNo')),
     }));
-    const plan = planBranchUpsert(existing, draft);
+    const identity = assignBranchIdentity(existing, normalized.value);
+    if (!identity.ok) throw new HttpsError('failed-precondition', identity.message);
+    const plan = planBranchUpsert(existing, { ...normalized.value, id: identity.id });
     if (!plan.ok) throw new HttpsError('failed-precondition', plan.message);
-    const current = snap.docs.find((item) => item.id === draft.id);
+    const current = snap.docs.find((item) => item.id === identity.id);
     const createdAt = typeof current?.get('createdAt') === 'string' ? current.get('createdAt') as string : now;
-    const stored: Branch = { ...draft, createdAt, updatedAt: now };
-    tx.set(db.collection(collectionNames.branches).doc(draft.id), stored);
+    const stored: Branch = {
+      ...normalized.value,
+      id: identity.id,
+      branchNo: identity.branchNo,
+      createdAt,
+      updatedAt: now,
+    };
+    tx.set(db.collection(collectionNames.branches).doc(identity.id), stored);
     for (const id of plan.demoteIds) {
+      const number = identity.demoteNumbers.find((row) => row.id === id);
       tx.update(db.collection(collectionNames.branches).doc(id), {
         isHeadquarters: false,
+        ...(number ? { branchNo: number.branchNo } : {}),
         updatedAt: now,
       });
     }
+    return { branchId: identity.id, branchNo: identity.branchNo };
   });
-  return { branchId: draft.id };
+  return saved;
 });
 
 export const assignUserBranchRole = onCall(callOptions, async (request) => {

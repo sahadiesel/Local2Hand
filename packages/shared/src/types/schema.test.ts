@@ -52,6 +52,8 @@ describe('firestore schema paths', () => {
       activeDriverIds: [],
     });
     expect(record.location).toBeNull();
+    expect(record.pickupPlaces).toEqual([]);
+    expect(record.defaultPickupId).toBeNull();
     expect(record.bankAccount).toBeNull();
     expect(record.verificationDocs.nationalId).toBe('https://example.com/id.jpg');
     expect(isGeoPoint(record.location)).toBe(false);

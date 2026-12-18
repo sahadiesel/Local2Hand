@@ -147,6 +147,15 @@ service firebase.storage {
       allow update, delete: if false;
     }
 
+    match /login_banner/{fileName} {
+      allow read: if isAdminAccount();
+      allow create, update: if isAdminAccount()
+        && fileName == 'current.jpg'
+        && request.resource.size <= 500 * 1024
+        && request.resource.contentType == 'image/jpeg';
+      allow delete: if isAdminAccount();
+    }
+
     match /trip_proofs/{tripId}/{orderId}/{kind}/{fileName} {
       allow read: if isOperator() || isTripDriver(tripId) || isOrderParty(orderId);
       allow create: if standardImage()
@@ -166,7 +175,8 @@ service firebase.storage {
         && prefix != 'claim_evidence'
         && prefix != 'payout_slips'
         && prefix != 'refund_slips'
-        && prefix != 'support_attachments';
+        && prefix != 'support_attachments'
+        && prefix != 'login_banner';
       allow create, update: if signedIn()
         && prefix != 'kyc_docs'
         && prefix != 'order_slips'
@@ -176,6 +186,7 @@ service firebase.storage {
         && prefix != 'payout_slips'
         && prefix != 'refund_slips'
         && prefix != 'support_attachments'
+        && prefix != 'login_banner'
         && standardImage();
       allow delete: if signedIn()
         && prefix != 'kyc_docs'
@@ -185,7 +196,8 @@ service firebase.storage {
         && prefix != 'claim_evidence'
         && prefix != 'payout_slips'
         && prefix != 'refund_slips'
-        && prefix != 'support_attachments';
+        && prefix != 'support_attachments'
+        && prefix != 'login_banner';
     }
   }
 }

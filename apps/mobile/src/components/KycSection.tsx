@@ -13,7 +13,6 @@ import { PrimaryButton } from './ui';
 const SLOTS: { key: keyof VerificationDocs; file: string; label: string }[] = [
   { key: 'nationalId', file: 'national-id.jpg', label: 'บัตรประชาชน' },
   { key: 'driverLicense', file: 'driver-license.jpg', label: 'ใบขับขี่' },
-  { key: 'bankBook', file: 'bank-book.jpg', label: 'หน้าสมุดบัญชี' },
 ];
 
 export function verificationLabel(status: VerificationStatus | null | undefined): string {
@@ -88,9 +87,12 @@ export function KycSection() {
         rejectionReason: privateProfile?.rejectionReason ?? null,
         activeDriverIds: privateProfile?.activeDriverIds ?? [],
       }, { merge: true });
-      await setDoc(doc(requireDb(), 'users', user.uid), { verificationStatus: 'PENDING' }, { merge: true });
+      if (status !== 'APPROVED' && status !== 'SUSPENDED') {
+        await setDoc(doc(requireDb(), 'users', user.uid), { verificationStatus: 'PENDING' }, { merge: true });
+      }
       await refresh();
-      Alert.alert('ส่งเอกสารแล้ว', 'สถานะเปลี่ยนเป็นรอตรวจสอบ');
+      const kept = status === 'APPROVED' || status === 'SUSPENDED';
+      Alert.alert('ส่งเอกสารแล้ว', kept ? 'บันทึกรูปแล้ว' : 'สถานะเปลี่ยนเป็นรอตรวจสอบ');
     } catch (error) {
       Alert.alert('อัปโหลดไม่สำเร็จ', error instanceof Error ? error.message : 'ลองอีกครั้ง');
     } finally {

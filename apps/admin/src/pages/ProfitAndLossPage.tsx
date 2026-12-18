@@ -7,6 +7,7 @@ import {
   EXPENSE_CATEGORIES,
   EXPENSE_CATEGORY_LABEL,
   HQ_COST_BRANCH_ID,
+  SUPER_ADMIN_EMAIL,
   summarizeMonth,
   type ExpenseCategory,
   type PnlExpenseFact,
@@ -56,7 +57,8 @@ function text(value: unknown): string {
 }
 
 export function ProfitAndLossPage() {
-  const { pricing } = useAdminAuth();
+  const { pricing, user } = useAdminAuth();
+  const superAdmin = user?.email?.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
   const { branches, branchName } = useHqBranch();
   const [month, setMonth] = useState(currentMonth);
   const [ledger, setLedger] = useState<PnlRevenueFact[]>([]);
@@ -70,6 +72,8 @@ export function ProfitAndLossPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<BackupRow | null>(null);
+  const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
 
   useEffect(() => {
     if (!db || !pricing) return undefined;
@@ -162,6 +166,33 @@ export function ProfitAndLossPage() {
       const call = httpsCallable(functions, 'deleteMonthlyExpense');
       await call({ expenseId });
       setMessage('ลบต้นทุนแล้ว');
+    } catch (cause) {
+      setError(messageOf(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function askDelete(row: BackupRow) {
+    setDeleteTarget(row);
+    setDeleteStep(1);
+  }
+
+  function closeDelete() {
+    setDeleteTarget(null);
+    setDeleteStep(1);
+  }
+
+  async function confirmDelete() {
+    if (!functions || !deleteTarget) return;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const call = httpsCallable(functions, 'deleteSystemBackup');
+      await call({ backupId: deleteTarget.id });
+      setMessage('ลบประวัติสำรองแล้ว');
+      closeDelete();
     } catch (cause) {
       setError(messageOf(cause));
     } finally {
@@ -315,22 +346,72 @@ export function ProfitAndLossPage() {
         {backups.length === 0 ? <p className="text-sm text-stone-500">ยังไม่มีประวัติสำรองข้อมูล</p> : (
           <ul className="space-y-2 text-sm">
             {backups.map((row) => (
-              <li key={row.id} className="rounded-xl bg-stone-50 px-3 py-2">
-                <p className="font-semibold">
-                  {row.status === 'SUCCESS' ? 'สำเร็จ' : 'ไม่สำเร็จ'}
-                  {' · '}
-                  {row.triggeredBy === 'MANUAL' ? 'กดเอง' : 'ตามเวลา'}
-                  {' · '}
-                  {row.createdAt ? new Date(row.createdAt).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' }) : '—'}
-                </p>
-                {row.outputUriPrefix ? <p className="break-all text-stone-600">{row.outputUriPrefix}</p> : null}
-                {row.errorMessage ? <p className="text-red-700">{row.errorMessage}</p> : null}
+              <li key={row.id} className="flex items-start gap-3 rounded-xl bg-stone-50 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold">
+                    {row.status === 'SUCCESS' ? 'สำเร็จ' : 'ไม่สำเร็จ'}
+                    {' · '}
+                    {row.triggeredBy === 'MANUAL' ? 'กดเอง' : 'ตามเวลา'}
+                    {' · '}
+                    {row.createdAt ? new Date(row.createdAt).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' }) : '—'}
+                  </p>
+                  {row.outputUriPrefix ? <p className="break-all text-stone-600">{row.outputUriPrefix}</p> : null}
+                  {row.errorMessage ? <p className="text-red-700">{row.errorMessage}</p> : null}
+                </div>
+                {superAdmin ? (
+                  <button
+                    type="button"
+                    aria-label="ลบประวัติสำรอง"
+                    disabled={busy}
+                    onClick={() => askDelete(row)}
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    <TrashIcon />
+                  </button>
+                ) : null}
               </li>
             ))}
           </ul>
         )}
       </section>
+      {deleteTarget ? (
+        <div className="fixed inset-0 z-20 grid place-items-center bg-black/40 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-lg">
+            <p className="text-sm font-semibold text-stone-500">ขั้นที่ {deleteStep} จาก 2</p>
+            <h3 className="mt-1 text-lg font-bold">{deleteStep === 1 ? 'ลบประวัติสำรองนี้?' : 'ยืนยันการลบอีกครั้ง'}</h3>
+            <p className="mt-2 text-sm text-stone-700">
+              {deleteTarget.createdAt ? new Date(deleteTarget.createdAt).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' }) : 'รายการนี้'}
+              {deleteStep === 1
+                ? ' จะหายจากประวัติ ไฟล์ในถังสำรองยังอยู่'
+                : ' กดลบถาวรเพื่อเอาออกจากประวัติ การลบนี้เอาคืนไม่ได้'}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" onClick={closeDelete} className="rounded-xl border px-4 py-2 text-sm font-semibold">ยกเลิก</button>
+              {deleteStep === 1 ? (
+                <button type="button" onClick={() => setDeleteStep(2)} className="rounded-xl bg-amber-400 px-4 py-2 text-sm font-bold text-black">
+                  ไปยืนยันขั้นถัดไป
+                </button>
+              ) : (
+                <button type="button" disabled={busy} onClick={() => void confirmDelete()} className="rounded-xl bg-red-700 px-4 py-2 text-sm font-bold text-white disabled:opacity-60">
+                  ลบถาวร
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-5 w-5" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M4 7h16" />
+      <path d="M9 7V5h6v2" />
+      <path d="M8 7l1 12h6l1-12" />
+      <path d="M10 11v5M14 11v5" />
+    </svg>
   );
 }
 

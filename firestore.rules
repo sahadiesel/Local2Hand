@@ -55,7 +55,8 @@ service cloud.firestore {
 
     // activeDriverIds is written only by Cloud Functions for an active trip.
     function isAssignedDriver() {
-      return isDriver()
+      return resource != null
+        && isDriver()
         && request.auth.uid in resource.data.get('activeDriverIds', []);
     }
 
@@ -139,11 +140,11 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow read: if isOperator()
-        || isOwner(uid)
-        || (signedIn() && request.auth.token.branch_admin != true)
-        || isBranchAdminFor(resource.data.branchId)
-        || (isBranchAdminFor(resource.data.assignedBranchId));
+      allow read: if isOwner(uid)
+        || isOperator()
+        || (resource != null && signedIn() && request.auth.token.branch_admin != true)
+        || (resource != null && isBranchAdminFor(resource.data.branchId))
+        || (resource != null && isBranchAdminFor(resource.data.assignedBranchId));
       allow create: if newUserBranchClear() && (
         isOperator()
         || (isOwner(uid) && selfServiceRoles(request.resource.data.roles) && ownerCreateVerification())
@@ -157,8 +158,11 @@ service cloud.firestore {
 
       // STRICT: buyers and sellers cannot read another person's private profile.
       match /private/profile {
-        allow read: if isOwner(uid) || isOperator() || isAssignedDriver()
-          || isBranchAdminFor(get(/databases/$(database)/documents/users/$(uid)).data.branchId);
+        allow read: if isOwner(uid)
+          || isOperator()
+          || isAssignedDriver()
+          || (exists(/databases/$(database)/documents/users/$(uid))
+            && isBranchAdminFor(get(/databases/$(database)/documents/users/$(uid)).data.branchId));
         allow create: if isOperator()
           || (isOwner(uid) && request.resource.data.get('activeDriverIds', []).size() == 0);
         allow update: if isOperator()
@@ -306,7 +310,7 @@ service cloud.firestore {
 
     match /branches/{branchId} {
       allow read: if isHqAdmin()
-        || (signedIn() && resource.data.isActive == true);
+        || (resource != null && resource.data.isActive == true);
       allow create, update, delete: if false;
     }
 

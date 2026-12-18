@@ -39,6 +39,10 @@ export interface BusinessRules {
     lineOaUrl: string;
     supportHours: string;
   };
+  /** First-screen advertisement. An empty imageUrl hides the banner. */
+  loginBanner: {
+    imageUrl: string;
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -63,6 +67,14 @@ function clipped(value: unknown, max: number): string {
 function claimHours(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 168) return fallback;
   return value;
+}
+
+/** Public https URLs only. Spaces and other schemes are treated as unset. */
+function httpsUrlOrEmpty(value: unknown, max: number): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('https://') || trimmed.length > max || /\s/.test(trimmed)) return '';
+  return trimmed;
 }
 
 /** LINE OA links are public https URLs. Anything else is treated as unset. */
@@ -91,6 +103,7 @@ export function parseBusinessRules(input: unknown): BusinessRules {
   const kshop = asRecord(data.kshop);
   const issuer = asRecord(data.receiptIssuer);
   const contact = asRecord(data.platformContact);
+  const banner = asRecord(data.loginBanner);
   let commissionRate = businessRules.commissionRate;
   if (typeof data.commissionRate === 'number' && Number.isFinite(data.commissionRate) && data.commissionRate >= 0) {
     if (data.commissionRate > 1 && data.commissionRate <= 100) commissionRate = data.commissionRate / 100;
@@ -131,6 +144,9 @@ export function parseBusinessRules(input: unknown): BusinessRules {
       lineOaUrl: httpsOrEmpty(contact.lineOaUrl, 300),
       supportHours: clipped(contact.supportHours, 120),
     },
+    loginBanner: {
+      imageUrl: httpsUrlOrEmpty(banner.imageUrl, 2000),
+    },
   };
 }
 
@@ -168,5 +184,8 @@ export const businessRules: BusinessRules = {
     lineOaId: '',
     lineOaUrl: '',
     supportHours: '',
+  },
+  loginBanner: {
+    imageUrl: '',
   },
 };

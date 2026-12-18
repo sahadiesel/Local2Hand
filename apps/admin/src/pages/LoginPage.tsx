@@ -1,21 +1,49 @@
 import { useState, type FormEvent } from 'react';
+import { sendPasswordResetEmail } from 'firebase/auth';
 import { useAdminAuth } from '../auth';
+import { auth } from '../firebase';
 
 export function LoginPage() {
   const { configured, signIn } = useAdminAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setError('');
+    setNotice('');
     try {
       await signIn(email, password);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'เข้าสู่ระบบไม่สำเร็จ');
+      setError(authMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resetPassword() {
+    const target = email.trim();
+    if (!target) {
+      setNotice('');
+      setError('ใส่อีเมลในช่องด้านบนก่อน แล้วกด Forgot Password ?');
+      return;
+    }
+    if (!auth) {
+      setError('ยังไม่ได้ตั้งค่า Firebase');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await sendPasswordResetEmail(auth, target);
+      setNotice('ส่งลิงก์ตั้งรหัสผ่านใหม่ไปที่อีเมลแล้ว เปิดกล่องจดหมายแล้วตั้งรหัสใหม่ก่อนกลับมาเข้าสู่ระบบ');
+    } catch (cause) {
+      setError(authMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -61,10 +89,33 @@ export function LoginPage() {
           />
         </label>
         {error ? <p className="text-sm text-red-700">{error}</p> : null}
+        {notice ? <p className="text-sm text-emerald-800">{notice}</p> : null}
         <button type="submit" disabled={busy} className="w-full rounded-xl bg-pine py-3 font-bold text-white disabled:opacity-60">
           {busy ? 'กำลังเข้าสู่ระบบ…' : 'เข้าสู่ระบบ'}
         </button>
+        <div className="flex justify-end">
+          <button type="button" disabled={busy} onClick={() => void resetPassword()} className="text-sm font-semibold text-sky-700 disabled:opacity-60">
+            Forgot Password ?
+          </button>
+        </div>
       </form>
     </main>
   );
+}
+
+function authCode(cause: unknown): string {
+  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') return cause.code;
+  return '';
+}
+
+function authMessage(cause: unknown): string {
+  const code = authCode(cause);
+  if (code === 'auth/too-many-requests') return 'ลองหลายครั้งเกินไป ระบบล็อกชั่วคราว รอประมาณ 15 นาที หรือกด Forgot Password ? เพื่อตั้งรหัสใหม่';
+  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found' || code === 'auth/invalid-login-credentials') {
+    return 'อีเมลหรือรหัสผ่านไม่ถูกต้อง';
+  }
+  if (code === 'auth/invalid-email') return 'อีเมลไม่ถูกต้อง';
+  if (code === 'auth/network-request-failed') return 'เชื่อมต่อไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+  if (cause instanceof Error && cause.message && !cause.message.startsWith('Firebase:')) return cause.message;
+  return 'เข้าสู่ระบบไม่สำเร็จ';
 }

@@ -7,6 +7,9 @@ export const SUPER_ADMIN_EMAIL = 'sahadiesel@gmail.com';
 
 export type VerificationStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
 
+/** How the member created the Firebase account. */
+export type SignupChannel = 'google' | 'email' | 'phone';
+
 /** One operator decision on `users/{uid}.verificationHistory`. */
 export interface VerificationReviewEvent {
   status: VerificationStatus;
@@ -42,6 +45,18 @@ export function isGeoPoint(value: unknown): value is GeoPoint {
   const point = value as { lat?: unknown; lng?: unknown };
   return typeof point.lat === 'number' && Number.isFinite(point.lat)
     && typeof point.lng === 'number' && Number.isFinite(point.lng);
+}
+
+/** Saved pickup pins on the private profile. Checkout still reads the default pin. */
+export const MAX_PICKUP_PLACES = 5;
+
+export interface PickupPlace {
+  id: string;
+  label: string;
+  exactAddress: string;
+  /** Extra place description. Empty when the member left it blank or the document is older. */
+  note: string;
+  location: GeoPoint;
 }
 
 export interface BankAccount {
@@ -89,10 +104,18 @@ export interface PrivateProfile {
   fullName: string;
   exactAddress: string;
   location: GeoPoint;
+  pickupPlaces: PickupPlace[];
+  defaultPickupId: string;
   bankAccount: BankAccount;
   activeDriverIds: string[];
   rejectionReason: string | null;
   verificationDocs: VerificationDocs;
+  firstName: string;
+  lastName: string;
+  signupChannel: SignupChannel | null;
+  signupAccount: string;
+  /** Applicant asked to be a driver. An operator confirms that role. */
+  applyAsDriver: boolean;
   updatedAt: string;
 }
 
@@ -105,11 +128,53 @@ export interface PrivateProfileRecord {
   fullName: string;
   exactAddress: string;
   location: GeoPoint | null;
+  pickupPlaces: PickupPlace[];
+  defaultPickupId: string | null;
   bankAccount: BankAccount | null;
   activeDriverIds: string[];
   rejectionReason: string | null;
   verificationDocs: VerificationDocs;
+  firstName: string;
+  lastName: string;
+  signupChannel: SignupChannel | null;
+  signupAccount: string;
+  applyAsDriver: boolean;
   updatedAt: string;
+}
+
+function readPickupPlaces(
+  raw: Record<string, unknown>,
+  exactAddress: string,
+  location: GeoPoint | null,
+): { places: PickupPlace[]; defaultId: string | null } {
+  const parsed = Array.isArray(raw.pickupPlaces)
+    ? raw.pickupPlaces.flatMap((item): PickupPlace[] => {
+      if (item === null || typeof item !== 'object') return [];
+      const place = item as Record<string, unknown>;
+      if (typeof place.id !== 'string' || place.id.trim() === '') return [];
+      if (typeof place.label !== 'string' || typeof place.exactAddress !== 'string') return [];
+      if (!isGeoPoint(place.location)) return [];
+      return [{
+        id: place.id,
+        label: place.label,
+        exactAddress: place.exactAddress,
+        note: typeof place.note === 'string' ? place.note : '',
+        location: place.location,
+      }];
+    }).slice(0, MAX_PICKUP_PLACES)
+    : [];
+  if (parsed.length > 0) {
+    const requested = typeof raw.defaultPickupId === 'string' ? raw.defaultPickupId : '';
+    const defaultId = parsed.some((place) => place.id === requested) ? requested : parsed[0].id;
+    return { places: parsed, defaultId };
+  }
+  if (location) {
+    return {
+      places: [{ id: 'home', label: 'จุดรับของ', exactAddress, note: '', location }],
+      defaultId: 'home',
+    };
+  }
+  return { places: [], defaultId: null };
 }
 
 function readText(value: unknown): string {
@@ -132,11 +197,16 @@ export function readPrivateProfile(data: unknown): PrivateProfileRecord {
   const ids = Array.isArray(raw.activeDriverIds)
     ? raw.activeDriverIds.filter((id): id is string => typeof id === 'string')
     : [];
+  const exactAddress = readText(raw.exactAddress);
+  const location = isGeoPoint(raw.location) ? raw.location : null;
+  const pickup = readPickupPlaces(raw, exactAddress, location);
   return {
     phone: readText(raw.phone),
     fullName: readText(raw.fullName),
-    exactAddress: readText(raw.exactAddress),
-    location: isGeoPoint(raw.location) ? raw.location : null,
+    exactAddress,
+    location,
+    pickupPlaces: pickup.places,
+    defaultPickupId: pickup.defaultId,
     bankAccount: bank
       ? {
           bankCode: readText(bank.bankCode),
@@ -152,6 +222,13 @@ export function readPrivateProfile(data: unknown): PrivateProfileRecord {
       driverLicense: readHttpUrl(docs.driverLicense),
       bankBook: readHttpUrl(docs.bankBook),
     },
+    firstName: readText(raw.firstName),
+    lastName: readText(raw.lastName),
+    signupChannel: raw.signupChannel === 'google' || raw.signupChannel === 'email' || raw.signupChannel === 'phone'
+      ? raw.signupChannel
+      : null,
+    signupAccount: readText(raw.signupAccount),
+    applyAsDriver: raw.applyAsDriver === true,
     updatedAt: readText(raw.updatedAt),
   };
 }

@@ -86,4 +86,12 @@ describe('parseBusinessRules', () => {
     expect(parseBusinessRules({ platformContact: { lineOaUrl: 'http://line.me/evil' } }).platformContact.lineOaUrl).toBe('');
     expect(parseBusinessRules({ platformContact: { lineOaUrl: `https://line.me/${'a'.repeat(300)}` } }).platformContact.lineOaUrl).toBe('');
   });
+
+  it('keeps an https login banner and drops anything else', () => {
+    expect(businessRules.loginBanner.imageUrl).toBe('');
+    const url = 'https://firebasestorage.googleapis.com/v0/b/app/o/login_banner%2Fcurrent.jpg?alt=media&token=abc';
+    expect(parseBusinessRules({ loginBanner: { imageUrl: ` ${url} ` } }).loginBanner.imageUrl).toBe(url);
+    expect(parseBusinessRules({ loginBanner: { imageUrl: 'http://example.com/a.jpg' } }).loginBanner.imageUrl).toBe('');
+    expect(parseBusinessRules({ loginBanner: { imageUrl: 'https://example.com/a b.jpg' } }).loginBanner.imageUrl).toBe('');
+  });
 });

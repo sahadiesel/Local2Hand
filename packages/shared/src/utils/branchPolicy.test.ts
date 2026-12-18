@@ -12,10 +12,13 @@ import {
   crossBranchOrderMessage,
   deliveryTripBranchDecision,
   hatyaiBranchFromRules,
+  fallbackHeadquartersLocator,
   isBranchAdminFor,
   isHqAdmin,
   normalizeBranchDraft,
   planBranchUpsert,
+  assignBranchIdentity,
+  nearestBranchHub,
   resolveBranchForLocation,
   stampBranchId,
   type BranchLocator,
@@ -71,6 +74,36 @@ describe('one headquarters', () => {
   });
 });
 
+describe('running branch numbers', () => {
+  const hatyai = { id: 'hatyai', isHeadquarters: true, branchNo: null };
+
+  it('gives the first normal branch 0001 and the next one 0002', () => {
+    const first = assignBranchIdentity([hatyai], draft({ id: '' }));
+    expect(first).toEqual({ ok: true, id: 'b0001', branchNo: '0001', demoteNumbers: [] });
+    const second = assignBranchIdentity(
+      [hatyai, { id: 'b0001', isHeadquarters: false, branchNo: '0001' }],
+      draft({ id: '', name: 'ยะลา', province: 'ยะลา' }),
+    );
+    expect(second).toEqual({ ok: true, id: 'b0002', branchNo: '0002', demoteNumbers: [] });
+  });
+
+  it('does not reuse a number after that branch becomes headquarters', () => {
+    const promoted = assignBranchIdentity(
+      [hatyai, { id: 'b0001', isHeadquarters: false, branchNo: '0001' }],
+      draft({ id: 'b0001', isHeadquarters: true }),
+    );
+    expect(promoted.ok).toBe(true);
+    if (!promoted.ok) return;
+    expect(promoted.branchNo).toBeNull();
+    expect(promoted.demoteNumbers).toEqual([{ id: 'hatyai', branchNo: '0002' }]);
+  });
+
+  it('rejects a new headquarters without a slug', () => {
+    const created = assignBranchIdentity([], draft({ id: '', isHeadquarters: true }));
+    expect(created.ok).toBe(false);
+  });
+});
+
 describe('headquarters and branch admin access', () => {
   it('treats the super admin, the admin claim, and role admin as headquarters', () => {
     expect(isHqAdmin({ adminClaim: true })).toBe(true);
@@ -103,6 +136,8 @@ describe('default branch migration', () => {
     expect(branch.hubLocation).toEqual({ lat: 7.01, lng: 100.47, label: 'คลังหาดใหญ่' });
     expect(branch.serviceRadiusKm).toBe(25);
     expect(branch.contactPhone).toBe('074000111');
+    expect(fallbackHeadquartersLocator(businessRules).id).toBe('hatyai');
+    expect(fallbackHeadquartersLocator({ ...businessRules, hub: { ...businessRules.hub, label: 'Hat Yai' } }).name).toBe('Hat Yai');
     expect(stampBranchId(undefined)).toBe('hatyai');
     expect(stampBranchId(null)).toBe('hatyai');
     expect(stampBranchId('')).toBe('hatyai');
@@ -189,6 +224,13 @@ describe('resolveBranchForLocation', () => {
       locator({ id: 'phatthalung', name: 'พัทลุง', hubLocation: { lat: 0.2, lng: 0 }, serviceRadiusKm: 80 }),
     ];
     expect(resolveBranchForLocation(0.15, 0, wide)?.id).toBe('phatthalung');
+  });
+
+  it('names the nearest hub even when the pin is outside its radius', () => {
+    const nearest = nearestBranchHub(13.7, 100.5, branches);
+    expect(nearest?.branch.id).toBe('phatthalung');
+    expect(nearest?.inside).toBe(false);
+    expect(nearestBranchHub(7.01, 100.5, branches)?.inside).toBe(true);
   });
 
   it('skips an inactive branch even when it is closer', () => {

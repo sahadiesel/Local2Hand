@@ -3,13 +3,14 @@ import { arrayUnion, collection, deleteDoc, doc, getDoc, onSnapshot, query, setD
 import { httpsCallable } from 'firebase/functions';
 import {
   collectionNames,
-  emptyVerificationDocs,
-  type PrivateProfile,
+  readPrivateProfile,
+  type PrivateProfileRecord,
   type UserRole,
   type VerificationDocs,
   type VerificationReviewEvent,
   type VerificationStatus,
   scoreBranchScope,
+  signupChannelLabel,
 } from '@local2hand/shared';
 import { useAdminAuth } from '../auth';
 import { db, functions, storage } from '../firebase';
@@ -30,18 +31,54 @@ type Row = {
 
 type BranchChoice = { id: string; name: string };
 
-type Filter = 'pending' | UserRole | 'all';
+type StatusTab = 'pending' | 'approved';
+type RoleFilter = 'all' | 'buyer' | 'seller' | 'branch_admin' | 'driver';
 
-const FILTERS: { id: Filter; label: string }[] = [
-  { id: 'pending', label: 'รอตรวจสอบ' },
-  { id: 'staff', label: 'พนักงาน' },
-  { id: 'driver', label: 'ผู้ส่งของ EV' },
-  { id: 'seller', label: 'ผู้ขาย' },
-  { id: 'buyer', label: 'ผู้ซื้อ' },
+const ROLE_FILTERS: { id: RoleFilter; label: string }[] = [
   { id: 'all', label: 'ทั้งหมด' },
+  { id: 'buyer', label: ROLE_LABEL.buyer },
+  { id: 'seller', label: ROLE_LABEL.seller },
+  { id: 'branch_admin', label: ROLE_LABEL.branch_admin },
+  { id: 'driver', label: ROLE_LABEL.driver },
 ];
 
 const ALL_ROLES: UserRole[] = ['buyer', 'seller', 'driver', 'staff', 'admin', 'branch_admin'];
+const MEMBER_ROLES: UserRole[] = ['buyer', 'seller', 'driver', 'branch_admin'];
+
+function rolesForDecision(checked: readonly UserRole[], existing: readonly UserRole[]): UserRole[] {
+  const next = MEMBER_ROLES.filter((role) => checked.includes(role));
+  if (existing.includes('admin')) next.push('admin');
+  if (existing.includes('staff')) next.push('staff');
+  return next.length > 0 ? next : ['buyer'];
+}
+
+function toggleMemberRole(current: readonly UserRole[], role: UserRole, checked: boolean): UserRole[] {
+  if (!checked) return current.filter((item) => item !== role);
+  const withoutPair = role === 'driver'
+    ? current.filter((item) => item !== 'branch_admin')
+    : role === 'branch_admin'
+      ? current.filter((item) => item !== 'driver')
+      : current;
+  return withoutPair.includes(role) ? [...withoutPair] : [...withoutPair, role];
+}
+
+function approvalIssue(desired: readonly UserRole[], detail: PrivateProfileRecord | null): string | null {
+  if (desired.includes('driver') && desired.includes('branch_admin')) {
+    return 'พนักงานส่งกับ admin สาขาต้องคนละบัญชี';
+  }
+  const nationalId = detail?.verificationDocs.nationalId ?? '';
+  const license = detail?.verificationDocs.driverLicense ?? '';
+  if (desired.includes('branch_admin') && !nationalId.startsWith('https://')) {
+    return 'admin สาขาต้องมีรูปบัตรประชาชนแนบแล้ว';
+  }
+  if (desired.includes('driver') && !license.startsWith('https://')) {
+    return 'พนักงานส่งต้องมีรูปใบขับขี่แนบแล้ว';
+  }
+  if (desired.includes('driver') && !nationalId.startsWith('https://')) {
+    return 'พนักงานส่งต้องมีรูปบัตรประชาชนแนบแล้ว';
+  }
+  return null;
+}
 const DOC_LABEL: Record<keyof VerificationDocs, string> = {
   nationalId: 'บัตรประชาชน',
   driverLicense: 'ใบขับขี่',
@@ -107,12 +144,13 @@ export function UsersPage() {
   const operational = useOperationalBranch();
   const { branchName } = useHqBranch();
   const [rows, setRows] = useState<Row[]>([]);
-  const [filter, setFilter] = useState<Filter>('pending');
+  const [statusTab, setStatusTab] = useState<StatusTab>('pending');
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
+  const openedTab = useRef(false);
   const [selected, setSelected] = useState<Row | null>(null);
-  const [detail, setDetail] = useState<PrivateProfile | null>(null);
+  const [detail, setDetail] = useState<PrivateProfileRecord | null>(null);
   const [roles, setRoles] = useState<UserRole[]>([]);
   const [branches, setBranches] = useState<BranchChoice[]>([]);
-  const [postRole, setPostRole] = useState<'branch_admin' | 'driver'>('branch_admin');
   const [postBranchId, setPostBranchId] = useState('');
   const [reason, setReason] = useState('');
   const [reasonNeeded, setReasonNeeded] = useState(false);
@@ -133,6 +171,10 @@ export function UsersPage() {
   useEffect(() => () => {
     if (noticeTimer.current !== null) window.clearTimeout(noticeTimer.current);
   }, []);
+
+  useEffect(() => {
+    openedTab.current = false;
+  }, [operational]);
 
   useEffect(() => {
     if (!db || operational === '') return undefined;
@@ -157,6 +199,10 @@ export function UsersPage() {
         verificationHistory: asHistory(item.get('verificationHistory')),
       }));
       setRows(next);
+      if (!openedTab.current) {
+        openedTab.current = true;
+        setStatusTab(next.some((row) => row.verificationStatus !== 'APPROVED') ? 'pending' : 'approved');
+      }
       void Promise.all(next.map(async (row) => {
         const privateSnap = await getDoc(doc(database, collectionNames.users, row.id, 'private', 'profile'));
         const fullName = privateSnap.get('fullName');
@@ -186,17 +232,17 @@ export function UsersPage() {
   })), []), [rows]);
 
   const visible = useMemo(() => rows.filter((row) => {
-    if (filter === 'all') return true;
-    if (filter === 'pending') return row.verificationStatus === 'PENDING';
-    return row.roles.includes(filter);
-  }), [filter, rows]);
+    const approved = row.verificationStatus === 'APPROVED';
+    if (statusTab === 'approved' ? !approved : approved) return false;
+    if (statusTab === 'pending' || roleFilter === 'all') return true;
+    return row.roles.includes(roleFilter);
+  }), [roleFilter, rows, statusTab]);
 
   async function open(row: Row) {
     if (!db) return;
     setSelected(row);
     setRoles(row.roles);
     setPostBranchId(row.assignedBranchId ?? '');
-    setPostRole(row.roles.includes('branch_admin') ? 'branch_admin' : 'driver');
     setError('');
     setReasonNeeded(false);
     const snap = await getDoc(doc(db, collectionNames.users, row.id, 'private', 'profile'));
@@ -205,28 +251,7 @@ export function UsersPage() {
       setReason('');
       return;
     }
-    const data = snap.data();
-    const docs = data.verificationDocs && typeof data.verificationDocs === 'object'
-      ? { ...emptyVerificationDocs(), ...data.verificationDocs }
-      : emptyVerificationDocs();
-    const location = data.location && typeof data.location === 'object' ? data.location as { lat?: number; lng?: number } : {};
-    const bank = data.bankAccount && typeof data.bankAccount === 'object' ? data.bankAccount as Record<string, unknown> : {};
-    const profile: PrivateProfile = {
-      fullName: typeof data.fullName === 'string' ? data.fullName : '',
-      phone: typeof data.phone === 'string' ? data.phone : '',
-      exactAddress: typeof data.exactAddress === 'string' ? data.exactAddress : '',
-      location: { lat: typeof location.lat === 'number' ? location.lat : 0, lng: typeof location.lng === 'number' ? location.lng : 0 },
-      bankAccount: {
-        bankCode: typeof bank.bankCode === 'string' ? bank.bankCode : '',
-        accountNumber: typeof bank.accountNumber === 'string' ? bank.accountNumber : '',
-        accountName: typeof bank.accountName === 'string' ? bank.accountName : '',
-        promptPayId: typeof bank.promptPayId === 'string' ? bank.promptPayId : '',
-      },
-      activeDriverIds: Array.isArray(data.activeDriverIds) ? data.activeDriverIds.filter((id) => typeof id === 'string') : [],
-      rejectionReason: typeof data.rejectionReason === 'string' ? data.rejectionReason : null,
-      verificationDocs: docs,
-      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
-    };
+    const profile = readPrivateProfile(snap.data());
     setDetail(profile);
     setReason(profile.rejectionReason ?? '');
   }
@@ -240,6 +265,17 @@ export function UsersPage() {
       reasonRef.current?.focus();
       return;
     }
+    const desired = rolesForDecision(roles, selected.roles);
+    const roleIssue = status === 'APPROVED' ? approvalIssue(desired, detail) : null;
+    if (roleIssue) {
+      setError(roleIssue);
+      return;
+    }
+    const needsBranch = desired.includes('driver') || desired.includes('branch_admin');
+    if (needsBranch && !postBranchId) {
+      setError('เลือกสาขาที่สังกัดสำหรับพนักงานส่งหรือ admin สาขา');
+      return;
+    }
     setBusy(true);
     setError('');
     setReasonNeeded(false);
@@ -250,17 +286,35 @@ export function UsersPage() {
       reason: needsReason ? reason.trim() : null,
     };
     try {
+      const clientRoles: UserRole[] = desired.filter((role) => role !== 'branch_admin');
+      if (selected.roles.includes('branch_admin')) clientRoles.push('branch_admin');
       await updateDoc(doc(db, collectionNames.users, selected.id), {
+        roles: clientRoles,
         verificationStatus: status,
         verificationReviewedAt: at,
         verificationHistory: arrayUnion(event),
       });
+      if (functions && pricing) {
+        const call = httpsCallable<
+          { uid: string; role: 'branch_admin' | 'driver'; assignedBranchId: string | null },
+          { roles: UserRole[]; assignedBranchId: string | null }
+        >(functions, 'assignUserBranchRole');
+        for (const role of ['branch_admin', 'driver'] as const) {
+          const want = desired.includes(role);
+          const had = selected.roles.includes(role);
+          const sameBranch = (selected.assignedBranchId ?? '') === postBranchId;
+          if (want === had && (!want || sameBranch)) continue;
+          await call({ uid: selected.id, role, assignedBranchId: want ? postBranchId : null });
+        }
+      }
       await setDoc(doc(db, collectionNames.users, selected.id, 'private', 'profile'), {
         rejectionReason: status === 'APPROVED' ? null : (needsReason ? reason.trim() : null),
         updatedAt: at,
       }, { merge: true });
       const next: Row = {
         ...selected,
+        roles: desired,
+        assignedBranchId: needsBranch ? postBranchId : selected.assignedBranchId,
         verificationStatus: status,
         verificationReviewedAt: at,
         verificationHistory: [...selected.verificationHistory, event],
@@ -274,58 +328,6 @@ export function UsersPage() {
           : 'ระงับบัญชี พร้อมเหตุผลและเวลาแล้ว');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'อัปเดตสถานะไม่สำเร็จ');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function postToBranch(revoke: boolean) {
-    if (!functions || !selected || !pricing) return;
-    if (!revoke && !postBranchId) {
-      setError('เลือกสาขาที่สังกัด');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    try {
-      const call = httpsCallable<
-        { uid: string; role: 'branch_admin' | 'driver'; assignedBranchId: string | null },
-        { roles: UserRole[]; assignedBranchId: string | null }
-      >(functions, 'assignUserBranchRole');
-      const result = await call({
-        uid: selected.id,
-        role: postRole,
-        assignedBranchId: revoke ? null : postBranchId,
-      });
-      const next = {
-        ...selected,
-        roles: result.data.roles,
-        assignedBranchId: result.data.assignedBranchId,
-      };
-      setSelected(next);
-      setRoles(result.data.roles);
-      setPostBranchId(result.data.assignedBranchId ?? '');
-      flash(revoke ? 'ถอดบทบาทสาขาแล้ว' : 'แต่งตั้งและผูกสาขาแล้ว');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'แต่งตั้งไม่สำเร็จ');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function saveRoles() {
-    if (!db || !selected || roles.length === 0) {
-      setError('ต้องมีอย่างน้อยหนึ่งบทบาท');
-      return;
-    }
-    setBusy(true);
-    setError('');
-    try {
-      await updateDoc(doc(db, collectionNames.users, selected.id), { roles });
-      setSelected({ ...selected, roles });
-      flash('บันทึกบทบาทแล้ว');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'บันทึกบทบาทไม่สำเร็จ');
     } finally {
       setBusy(false);
     }
@@ -359,7 +361,8 @@ export function UsersPage() {
     setError('');
     try {
       const count = await seedMockUsers(db, storage);
-      setFilter('all');
+      setRoleFilter('all');
+      setStatusTab('pending');
       flash(`สร้างข้อมูลจำลอง ${count} คนแล้ว`);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : 'สร้างข้อมูลจำลองไม่สำเร็จ';
@@ -372,7 +375,7 @@ export function UsersPage() {
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-bold">ตรวจสอบเอกสารและอนุมัติผู้ใช้</h1>
+        <h1 className="text-2xl font-bold">สมาชิกและผู้ใช้งาน</h1>
         {branchScope ? null : (
           <button type="button" disabled={busy} onClick={() => void seed()} className="rounded-xl border border-pine px-3 py-2 text-sm font-semibold text-pine disabled:opacity-50">
             สร้างข้อมูลจำลองผู้ใช้และเอกสาร
@@ -382,18 +385,24 @@ export function UsersPage() {
       {operational === '' ? <p className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">บัญชียังไม่ได้ผูกสาขา</p> : null}
       {operational ? <p className="text-sm text-stone-600">แสดงเฉพาะผู้ใช้ในสาขา {branchName(operational)}</p> : null}
       <div className="grid gap-3 sm:grid-cols-4">
-        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">ผู้ซื้อ</p><p className="text-2xl font-bold">{summary.buyers}</p></article>
-        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">ผู้ขาย</p><p className="text-2xl font-bold">{summary.sellers}</p></article>
-        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">คนขับ</p><p className="text-2xl font-bold">{summary.drivers}</p></article>
-        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">แอดมินสาขา</p><p className="text-2xl font-bold">{summary.branchAdmins}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">{ROLE_LABEL.buyer}</p><p className="text-2xl font-bold">{summary.buyers}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">{ROLE_LABEL.seller}</p><p className="text-2xl font-bold">{summary.sellers}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">{ROLE_LABEL.driver}</p><p className="text-2xl font-bold">{summary.drivers}</p></article>
+        <article className="rounded-2xl bg-white p-3 shadow-sm"><p className="text-xs text-stone-500">{ROLE_LABEL.branch_admin}</p><p className="text-2xl font-bold">{summary.branchAdmins}</p></article>
       </div>
-      <div className="flex flex-wrap gap-2">
-        {FILTERS.map((item) => (
-          <button key={item.id} type="button" onClick={() => setFilter(item.id)} className={`rounded-full px-3 py-1 text-sm font-semibold ${filter === item.id ? 'bg-pine text-white' : 'bg-white'}`}>
-            {item.label}
-          </button>
-        ))}
+      <div className="inline-flex rounded-xl bg-white p-1 shadow-sm">
+        <button type="button" onClick={() => { openedTab.current = true; setStatusTab('pending'); }} className={`rounded-lg px-4 py-2 text-sm font-bold ${statusTab === 'pending' ? 'bg-pine text-white' : 'text-stone-600'}`}>รออนุมัติ</button>
+        <button type="button" onClick={() => { openedTab.current = true; setStatusTab('approved'); }} className={`rounded-lg px-4 py-2 text-sm font-bold ${statusTab === 'approved' ? 'bg-pine text-white' : 'text-stone-600'}`}>อนุมัติแล้ว</button>
       </div>
+      {statusTab === 'approved' ? (
+        <div className="flex flex-wrap gap-2">
+          {ROLE_FILTERS.map((item) => (
+            <button key={item.id} type="button" onClick={() => setRoleFilter(item.id)} className={`rounded-full px-3 py-1 text-sm font-semibold ${roleFilter === item.id ? 'bg-pine text-white' : 'bg-white'}`}>
+              {item.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
       {error ? <p className="rounded-xl bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
       {notice ? <p className="rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-900">{notice}</p> : null}
       <div className="overflow-hidden rounded-2xl bg-white shadow-sm">
@@ -409,7 +418,7 @@ export function UsersPage() {
           </thead>
           <tbody>
             {visible.length === 0 ? (
-              <tr><td className="px-3 py-6 text-stone-500" colSpan={pricing ? 5 : 4}>ไม่มีรายการในตัวกรองนี้</td></tr>
+              <tr><td className="px-3 py-6 text-stone-500" colSpan={pricing ? 5 : 4}>{statusTab === 'pending' ? 'ไม่มีผู้รออนุมัติ' : 'ไม่มีรายการในตัวกรองนี้'}</td></tr>
             ) : visible.map((row) => (
               <tr key={row.id} className="border-t hover:bg-emerald-50">
                 <td className="cursor-pointer px-3 py-3 font-semibold" onClick={() => void open(row)}>
@@ -457,6 +466,9 @@ export function UsersPage() {
               <div className="min-w-0">
                 <h2 className="text-xl font-bold"><MemberName displayName={selected.displayName} fullName={detail?.fullName || fullNames[selected.id] || ''} /></h2>
                 <p className="text-sm text-stone-500">{selected.id}</p>
+                <p className="text-sm font-semibold text-pine">
+                  ช่องทาง: {signupChannelLabel(detail?.signupChannel ?? null)}
+                </p>
               </div>
               <div className="flex shrink-0 items-start gap-2">
                 <div className={`min-w-[9.5rem] rounded-xl border px-3 py-2 text-right ${statusTone(selected.verificationStatus)}`}>
@@ -490,12 +502,32 @@ export function UsersPage() {
             ) : null}
             {detail ? (
               <dl className="mt-4 grid gap-1 text-sm">
-                <div>ชื่อจริง: {detail.fullName || '—'}</div>
+                <div>ช่องทางสมัคร: {signupChannelLabel(detail.signupChannel)}</div>
+                <div>บัญชีที่สมัคร: {detail.signupAccount || '—'}</div>
+                <div>ชื่อ: {detail.firstName || '—'}</div>
+                <div>นามสกุล: {detail.lastName || '—'}</div>
+                <div>ชื่อที่แสดง: {detail.fullName || selected.displayName || '—'}</div>
                 <div>เบอร์: {detail.phone || '—'}</div>
                 <div>ที่อยู่: {detail.exactAddress || '—'}</div>
-                <div>พิกัด: {detail.location.lat}, {detail.location.lng}</div>
-                <div>บัญชี: {detail.bankAccount.bankCode} {detail.bankAccount.accountNumber} {detail.bankAccount.accountName}</div>
-                <div>พร้อมเพย์: {detail.bankAccount.promptPayId || '—'}</div>
+                <div>คำอธิบายสถานที่: {detail.pickupPlaces.map((place) => place.note.trim()).filter(Boolean).join(' · ') || '—'}</div>
+                <div>พิกัด: {detail.location ? `${detail.location.lat}, ${detail.location.lng}` : '—'}</div>
+                <div>
+                  จุดรับของ: {detail.pickupPlaces.length === 0
+                    ? '—'
+                    : detail.pickupPlaces.map((place) => {
+                      const bits = [
+                        place.label || 'ไม่มีชื่อ',
+                        place.exactAddress || 'ไม่มีที่อยู่',
+                        place.note.trim() ? place.note.trim() : 'ไม่มีคำอธิบาย',
+                        `${place.location.lat}, ${place.location.lng}`,
+                      ];
+                      return `${bits.join(' · ')}${place.id === detail.defaultPickupId ? ' (ค่าเริ่มต้น)' : ''}`;
+                    }).join(' | ')}
+                </div>
+                <div>ธนาคาร: {detail.bankAccount?.bankCode || '—'}</div>
+                <div>เลขบัญชี: {detail.bankAccount?.accountNumber || '—'}</div>
+                <div>ชื่อบัญชี: {detail.bankAccount?.accountName || '—'}</div>
+                <div>พร้อมเพย์: {detail.bankAccount?.promptPayId || '—'}</div>
               </dl>
             ) : <p className="mt-4 text-sm text-stone-500">ยังไม่มีข้อมูลส่วนตัว</p>}
             <div className="mt-4 grid gap-3 sm:grid-cols-3">
@@ -511,47 +543,30 @@ export function UsersPage() {
             </div>
             {branchScope ? null : <fieldset className="mt-4">
               <legend className="text-sm font-bold">บทบาท</legend>
+              <p className="mt-1 text-xs text-stone-500">ผู้ซื้อกับผู้ขายอยู่บัญชีเดียวกันได้ พนักงานส่งกับ admin สาขาต้องคนละบัญชี และต้องมีเอกสารแนบแล้ว</p>
+              {detail?.applyAsDriver ? <p className="mt-1 text-sm font-semibold text-amber-900">ผู้สมัครขอเป็นพนักงานส่ง</p> : null}
               <div className="mt-2 flex flex-wrap gap-3">
-                {ALL_ROLES.map((role) => (
+                {MEMBER_ROLES.map((role) => (
                   <label key={role} className="flex items-center gap-2 text-sm">
                     <input
                       type="checkbox"
                       checked={roles.includes(role)}
-                      disabled={role === 'branch_admin'}
-                      onChange={(event) => setRoles((current) => event.target.checked ? [...current, role] : current.filter((item) => item !== role))}
+                      onChange={(event) => setRoles((current) => toggleMemberRole(current, role, event.target.checked))}
                     />
                     {ROLE_LABEL[role]}
                   </label>
                 ))}
               </div>
-              <button type="button" disabled={busy} onClick={() => void saveRoles()} className="mt-2 rounded-xl border px-3 py-2 text-sm font-semibold disabled:opacity-50">บันทึกบทบาท</button>
+              {roles.includes('driver') || roles.includes('branch_admin') ? (
+                <label className="mt-3 block text-sm font-semibold">
+                  สาขาที่สังกัด
+                  <select className="mt-1 w-full rounded-xl border px-3 py-2" value={postBranchId} onChange={(event) => setPostBranchId(event.target.value)}>
+                    <option value="">เลือกสาขา</option>
+                    {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+                  </select>
+                </label>
+              ) : null}
             </fieldset>}
-            {pricing ? (
-              <fieldset className="mt-4 rounded-xl bg-stone-50 p-3">
-                <legend className="px-1 text-sm font-bold">แต่งตั้งแอดมินสาขาหรือคนขับ</legend>
-                <p className="text-xs text-stone-600">บัญชีนี้สังกัดได้หนึ่งสาขา ใช้ร่วมกันระหว่างแอดมินสาขาและคนขับ และอัปเดตทั้ง Firestore กับ custom claims</p>
-                <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                  <label className="text-sm font-semibold">
-                    บทบาท
-                    <select className="mt-1 w-full rounded-xl border px-3 py-2" value={postRole} onChange={(event) => setPostRole(event.target.value as 'branch_admin' | 'driver')}>
-                      <option value="branch_admin">แอดมินสาขา</option>
-                      <option value="driver">คนขับ</option>
-                    </select>
-                  </label>
-                  <label className="text-sm font-semibold">
-                    สาขาที่สังกัด
-                    <select className="mt-1 w-full rounded-xl border px-3 py-2" value={postBranchId} onChange={(event) => setPostBranchId(event.target.value)}>
-                      <option value="">เลือกสาขา</option>
-                      {branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
-                    </select>
-                  </label>
-                </div>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button type="button" disabled={busy} onClick={() => void postToBranch(false)} className="rounded-xl bg-pine px-3 py-2 text-sm font-bold text-white disabled:opacity-50">แต่งตั้ง</button>
-                  <button type="button" disabled={busy} onClick={() => void postToBranch(true)} className="rounded-xl border px-3 py-2 text-sm font-semibold disabled:opacity-50">ถอดถอน</button>
-                </div>
-              </fieldset>
-            ) : null}
             <label className="mt-4 block text-sm font-semibold">
               เหตุผล (บังคับเมื่อไม่อนุมัติหรือระงับ)
               <textarea

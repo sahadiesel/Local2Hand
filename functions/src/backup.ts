@@ -3,6 +3,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import {
+  SUPER_ADMIN_EMAIL,
   backupBucketDecision,
   collectionNames,
   firestoreBackupPrefix,
@@ -12,12 +13,12 @@ import {
 import './admin';
 import { callerIsPurgeAdmin } from './auth';
 
-const callOptions = { region: 'asia-southeast1' as const, invoker: 'public' as const, timeoutSeconds: 120 };
+const callOptions = { region: 'asia-southeast1' as const, invoker: 'public' as const, timeoutSeconds: 540 };
 const scheduleOptions = {
   schedule: '0 3 * * *',
   timeZone: 'Asia/Bangkok',
   region: 'asia-southeast1' as const,
-  timeoutSeconds: 120,
+  timeoutSeconds: 540,
 };
 
 function projectId(): string {
@@ -73,11 +74,12 @@ async function runFirestoreBackup(triggeredBy: BackupTrigger): Promise<{
   const db = getFirestore();
   try {
     const client = new v1.FirestoreAdminClient();
-    await client.exportDocuments({
+    const [operation] = await client.exportDocuments({
       name: client.databasePath(projectId(), '(default)'),
       outputUriPrefix,
       collectionIds: [...collections],
     });
+    await operation.promise();
     const ref = db.collection(collectionNames.systemBackups).doc();
     await ref.set({
       status: 'SUCCESS',
@@ -113,4 +115,23 @@ export const scheduledFirestoreBackup = onSchedule(scheduleOptions, async () => 
 export const runFirestoreBackupNow = onCall(callOptions, async (request) => {
   await requireFinanceAdmin(request.auth?.uid, request.auth?.token);
   return runFirestoreBackup('MANUAL');
+});
+
+/** Removes one backup history row. The files in the backup bucket stay. */
+export const deleteSystemBackup = onCall(callOptions, async (request) => {
+  const email = request.auth?.token && 'email' in request.auth.token && typeof request.auth.token.email === 'string'
+    ? request.auth.token.email.trim().toLowerCase()
+    : '';
+  if (email !== SUPER_ADMIN_EMAIL) throw new HttpsError('permission-denied', 'เฉพาะซูเปอร์แอดมินลบประวัติสำรองได้');
+  const backupId = request.data && typeof request.data === 'object' && 'backupId' in request.data
+    ? request.data.backupId
+    : '';
+  if (typeof backupId !== 'string' || !/^[A-Za-z0-9]{10,40}$/.test(backupId)) {
+    throw new HttpsError('invalid-argument', 'ไม่พบรายการ');
+  }
+  const ref = getFirestore().collection(collectionNames.systemBackups).doc(backupId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError('not-found', 'ไม่พบรายการ');
+  await ref.delete();
+  return { backupId };
 });

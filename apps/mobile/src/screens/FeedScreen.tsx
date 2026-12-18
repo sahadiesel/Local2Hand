@@ -9,13 +9,16 @@ import {
   filterBranchCatalog,
   haversineKm,
   isGeoPoint,
+  nearestBranchHub,
+  OUTSIDE_BRANCH_SERVICE_MESSAGE,
   resolveBranchForLocation,
   type CatalogSort,
   type ItemCondition,
   type Product,
 } from '@local2hand/shared';
 import { useAuth } from '../auth/AuthContext';
-import { Choice } from '../components/ui';
+import { BranchSelect } from '../components/BranchSelect';
+import { Choice, Notice } from '../components/ui';
 import { requireDb } from '../firebase/client';
 import { useActiveBranches } from '../lib/branches';
 import { SellerTrust } from '../components/SellerTrust';
@@ -34,7 +37,7 @@ function readProduct(id: string, data: Record<string, unknown>): Row | null {
 export function FeedScreen() {
   const navigation = useNavigation<NativeStackNavigationProp<FeedStackParamList>>();
   const { privateProfile, profile } = useAuth();
-  const branches = useActiveBranches();
+  const { branches, ready, error: branchError } = useActiveBranches();
   const [branchId, setBranchId] = useState('');
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
@@ -47,16 +50,24 @@ export function FeedScreen() {
   const [sort, setSort] = useState<CatalogSort>('newest');
 
   useEffect(() => {
-    if (branchId || branches.length === 0) return;
+    if (!ready) return;
+    if (branches.length === 0) {
+      setLoading(false);
+      setError(branchError || 'ยังไม่มีสาขาที่เปิดให้บริการ');
+      return;
+    }
+    if (branchId && branches.some((branch) => branch.id === branchId)) return;
     const pin = isGeoPoint(privateProfile?.location) ? privateProfile.location : null;
-    const matched = pin ? resolveBranchForLocation(pin.lat, pin.lng, branches) : null;
+    const nearest = pin ? nearestBranchHub(pin.lat, pin.lng, branches) : null;
     const saved = branches.find((branch) => branch.id === profile?.branchId);
     const headquarters = branches.find((branch) => branch.isHeadquarters) ?? branches[0];
-    setBranchId(matched?.id ?? saved?.id ?? headquarters?.id ?? '');
-  }, [branchId, branches, privateProfile?.location, profile?.branchId]);
+    setError('');
+    setBranchId(nearest?.branch.id ?? saved?.id ?? headquarters.id);
+  }, [ready, branchError, branchId, branches, privateProfile?.location, profile?.branchId]);
 
   useEffect(() => {
     if (!branchId) return undefined;
+    setLoading(true);
     const feed = query(
       collection(requireDb(), collectionNames.products),
       where('branchId', '==', branchId),
@@ -100,6 +111,7 @@ export function FeedScreen() {
 
   const origin = isGeoPoint(privateProfile?.location) ? privateProfile.location : null;
   const branchName = branches.find((branch) => branch.id === branchId)?.name ?? '';
+  const outside = Boolean(origin && branches.length > 0 && !resolveBranchForLocation(origin.lat, origin.lng, branches));
 
   return (
     <FlatList
@@ -110,11 +122,8 @@ export function FeedScreen() {
       ListHeaderComponent={
         <View style={styles.filters}>
           <Text style={styles.branchTitle}>{branchName ? `สาขา${branchName}` : 'เลือกสาขา'}</Text>
-          <View style={styles.row}>
-            {branches.map((branch) => (
-              <Choice key={branch.id} label={branch.name} selected={branch.id === branchId} onPress={() => setBranchId(branch.id)} />
-            ))}
-          </View>
+          <BranchSelect branches={branches} value={branchId} onChange={setBranchId} />
+          {outside ? <Notice tone="warn" text={OUTSIDE_BRANCH_SERVICE_MESSAGE} /> : null}
           <TextInput
             value={search}
             onChangeText={setSearch}

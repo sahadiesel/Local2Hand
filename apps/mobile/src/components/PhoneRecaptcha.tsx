@@ -1,55 +1,102 @@
 import React, { forwardRef, useImperativeHandle, useRef, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
+import { phoneSmsErrorText } from '@local2hand/shared';
 import { colors } from '../theme';
 
 export type PhoneRecaptchaHandle = {
-  type: 'recaptcha';
-  verify: () => Promise<string>;
+  verify: (phoneE164: string) => Promise<string>;
 };
 
-function recaptchaHtml(config: Record<string, string>): string {
-  const payload = JSON.stringify({
-    apiKey: config.apiKey,
-    authDomain: config.authDomain,
-    projectId: config.projectId,
-    appId: config.appId,
-  });
+const CHROME_AGENT = 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+function recaptchaHtml(input: { apiKey: string; authDomain: string; phoneNumber: string }): string {
+  const payload = JSON.stringify(input).replace(/</g, '\\u003c');
   return `<!DOCTYPE html>
 <html>
 <head>
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-auth-compat.js"></script>
+  <style>
+    body { font-family: sans-serif; margin: 16px; color: #1c1917; }
+    #status { color: #57534e; }
+  </style>
 </head>
 <body>
-  <p style="font-family:sans-serif">ยืนยันว่าไม่ใช่โปรแกรมอัตโนมัติ</p>
+  <p id="status">กำลังเตรียมการยืนยัน…</p>
   <div id="recaptcha"></div>
   <script>
-    const config = ${payload};
-    firebase.initializeApp(config);
-    const verifier = new firebase.auth.RecaptchaVerifier('recaptcha', {
-      size: 'normal',
-      callback: (token) => {
-        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'token', token }));
-      },
-      'expired-callback': () => {
-        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'error', message: 'การยืนยันหมดอายุ' }));
+    const input = ${payload};
+    function report(message) {
+      window.ReactNativeWebView.postMessage(JSON.stringify(message));
+    }
+    function fail(code) {
+      report({ type: 'error', message: String(code || 'ส่งรหัสไม่สำเร็จ') });
+    }
+    async function onSolved(token) {
+      document.getElementById('status').textContent = 'กำลังส่งรหัส SMS…';
+      try {
+        const body = {
+          phoneNumber: input.phoneNumber,
+          recaptchaToken: token,
+          clientType: 'CLIENT_TYPE_WEB'
+        };
+        const response = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=' + encodeURIComponent(input.apiKey), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const data = await response.json();
+        if (!response.ok || !data.sessionInfo) {
+          const message = data && data.error && data.error.message;
+          const detail = data && data.error && data.error.errors && data.error.errors[0] && data.error.errors[0].message;
+          fail([message, detail].filter(Boolean).join(' '));
+          return;
+        }
+        report({ type: 'session', sessionInfo: data.sessionInfo });
+      } catch (error) {
+        fail(error && error.message);
       }
-    });
-    verifier.render().catch((error) => {
-      window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'error', message: String(error && error.message || error) }));
-    });
+    }
+    function onRecaptchaLoad() {
+      if (!window.grecaptcha || typeof grecaptcha.render !== 'function') {
+        fail('โหลดการยืนยันไม่สำเร็จ');
+        return;
+      }
+      fetch('https://identitytoolkit.googleapis.com/v1/recaptchaParams?key=' + encodeURIComponent(input.apiKey))
+        .then((response) => response.json())
+        .then((data) => {
+          if (!data.recaptchaSiteKey) {
+            fail('ยังตั้งค่า reCAPTCHA ของ Firebase ไม่ครบ');
+            return;
+          }
+          document.getElementById('status').textContent = 'ยืนยันว่าไม่ใช่โปรแกรมอัตโนมัติ';
+          grecaptcha.render('recaptcha', {
+            sitekey: data.recaptchaSiteKey,
+            callback: onSolved,
+            'expired-callback': () => fail('การยืนยันหมดอายุ')
+          });
+        })
+        .catch((error) => fail(error && error.message));
+    }
   </script>
+  <script src="https://www.google.com/recaptcha/api.js?onload=onRecaptchaLoad&render=explicit"></script>
 </body>
 </html>`;
 }
 
-export const PhoneRecaptcha = forwardRef<PhoneRecaptchaHandle, { config: Record<string, string> }>(
-  function PhoneRecaptcha({ config }, ref) {
-    const pending = useRef<{ resolve: (token: string) => void; reject: (error: Error) => void } | null>(null);
+export const PhoneRecaptcha = forwardRef<PhoneRecaptchaHandle, { apiKey: string; authDomain: string }>(
+  function PhoneRecaptcha({ apiKey, authDomain }, ref) {
+    const pending = useRef<{ resolve: (sessionInfo: string) => void; reject: (error: Error) => void } | null>(null);
     const [visible, setVisible] = useState(false);
     const [attempt, setAttempt] = useState(0);
+    const [html, setHtml] = useState('');
+
+    function settleError(message: string) {
+      const text = phoneSmsErrorText(message);
+      pending.current?.reject(new Error(text === 'ส่งรหัสไม่สำเร็จ' && message && !message.includes('ส่งรหัส') ? message : text));
+      pending.current = null;
+      setVisible(false);
+    }
 
     function cancel() {
       pending.current?.reject(new Error('ยกเลิกการยืนยันตัวตน'));
@@ -58,8 +105,8 @@ export const PhoneRecaptcha = forwardRef<PhoneRecaptchaHandle, { config: Record<
     }
 
     useImperativeHandle(ref, () => ({
-      type: 'recaptcha' as const,
-      verify() {
+      verify(phoneE164: string) {
+        setHtml(recaptchaHtml({ apiKey, authDomain, phoneNumber: phoneE164 }));
         setAttempt((value) => value + 1);
         setVisible(true);
         return new Promise((resolve, reject) => {
@@ -74,32 +121,34 @@ export const PhoneRecaptcha = forwardRef<PhoneRecaptchaHandle, { config: Record<
           <Pressable onPress={cancel}><Text style={styles.cancel}>ยกเลิก</Text></Pressable>
           <Text style={styles.title}>ยืนยันเบอร์โทร</Text>
         </View>
-        <WebView
-          key={attempt}
-          originWhitelist={['*']}
-          source={{ html: recaptchaHtml(config), baseUrl: `https://${config.authDomain}` }}
-          javaScriptEnabled
-          domStorageEnabled
-          thirdPartyCookiesEnabled
-          onMessage={(event) => {
-            try {
-              const data = JSON.parse(event.nativeEvent.data) as { type?: string; token?: string; message?: string };
-              if (data.type === 'token' && data.token) {
-                pending.current?.resolve(data.token);
-                pending.current = null;
-                setVisible(false);
-              } else if (data.type === 'error') {
-                pending.current?.reject(new Error(data.message || 'ยืนยันตัวตนไม่สำเร็จ'));
-                pending.current = null;
-                setVisible(false);
+        {html ? (
+          <WebView
+            key={attempt}
+            originWhitelist={['*']}
+            source={{ html, baseUrl: `https://${authDomain}` }}
+            userAgent={CHROME_AGENT}
+            javaScriptEnabled
+            domStorageEnabled
+            thirdPartyCookiesEnabled
+            sharedCookiesEnabled
+            setSupportMultipleWindows={false}
+            onError={() => settleError('เปิดหน้ายืนยันไม่สำเร็จ')}
+            onMessage={(event) => {
+              try {
+                const data = JSON.parse(event.nativeEvent.data) as { type?: string; sessionInfo?: string; message?: string };
+                if (data.type === 'session' && data.sessionInfo) {
+                  pending.current?.resolve(data.sessionInfo);
+                  pending.current = null;
+                  setVisible(false);
+                } else if (data.type === 'error') {
+                  settleError(data.message || 'ส่งรหัสไม่สำเร็จ');
+                }
+              } catch {
+                settleError('ส่งรหัสไม่สำเร็จ');
               }
-            } catch {
-              pending.current?.reject(new Error('ยืนยันตัวตนไม่สำเร็จ'));
-              pending.current = null;
-              setVisible(false);
-            }
-          }}
-        />
+            }}
+          />
+        ) : null}
       </Modal>
     );
   },

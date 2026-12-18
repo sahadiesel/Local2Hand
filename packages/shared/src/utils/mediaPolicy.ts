@@ -18,6 +18,7 @@ const PROTECTED_PREFIXES = [
   'payout_slips/',
   'refund_slips/',
   'support_attachments/',
+  'login_banner/',
 ] as const;
 const PURGE_PREFIXES = ['products/', 'trip_proofs/'] as const;
 
@@ -86,7 +87,7 @@ export function proofUrlsAccepted(urls: readonly string[], prefix: string, min: 
  */
 export function pathsSafeToDelete(paths: readonly string[]): string[] {
   if (paths.some((path) => isProtectedMediaPath(path) || !isPurgeableMediaPath(path))) {
-    throw new Error('refusing to delete a payment slip, a payout slip, a refund slip, a KYC document, claim evidence, a support attachment, or an unknown object');
+    throw new Error('refusing to delete a payment slip, a payout slip, a refund slip, a KYC document, claim evidence, a support attachment, a login banner, or an unknown object');
   }
   return [...paths];
 }

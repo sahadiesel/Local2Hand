@@ -1,19 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import {
   BUSINESS_RULES_DOC_ID,
+  LOGIN_BANNER_STORAGE_PATH,
   businessRules as fallbackRules,
   collectionNames,
   parseBusinessRules,
-  parseLatLng,
   embedQrAmount,
   quoteOrder,
   type BusinessRules,
   type ItemSize,
 } from '@local2hand/shared';
 import { useAdminAuth } from '../auth';
-import { HubMap } from '../components/HubMap';
-import { db } from '../firebase';
+import { BranchDesk } from '../components/BranchDesk';
+import { LoginBannerField, type LoginBannerHandle } from '../components/LoginBannerField';
+import { db, storage } from '../firebase';
 import { baht } from '../lib/labels';
 
 function numberField(value: string, fallback: number): number {
@@ -24,13 +26,13 @@ function numberField(value: string, fallback: number): number {
 export function SettingsPage() {
   const { pricing } = useAdminAuth();
   const [rules, setRules] = useState<BusinessRules>(fallbackRules);
-  const [paste, setPaste] = useState('');
   const [samplePrice, setSamplePrice] = useState('1400');
   const [sampleKm, setSampleKm] = useState('6.2');
   const [sampleSize, setSampleSize] = useState<ItemSize>('M');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const bannerRef = useRef<LoginBannerHandle>(null);
 
   useEffect(() => {
     if (!db) return undefined;
@@ -48,30 +50,6 @@ export function SettingsPage() {
 
   function patch(next: Partial<BusinessRules>) {
     setRules((current) => ({ ...current, ...next }));
-  }
-
-  function applyPaste() {
-    const point = parseLatLng(paste);
-    if (!point) {
-      setError('อ่านพิกัดไม่ได้ วางในรูป 7.0086, 100.4747 หรือลิงก์ Google Maps');
-      return;
-    }
-    setError('');
-    patch({ hub: { ...rules.hub, lat: point.lat, lng: point.lng } });
-  }
-
-  function useCurrent() {
-    if (!navigator.geolocation) {
-      setError('เบราว์เซอร์นี้ไม่เปิดตำแหน่ง');
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        setError('');
-        patch({ hub: { ...rules.hub, lat: position.coords.latitude, lng: position.coords.longitude } });
-      },
-      () => setError('ดึงพิกัดปัจจุบันไม่สำเร็จ'),
-    );
   }
 
   async function save() {
@@ -97,10 +75,26 @@ export function SettingsPage() {
     setError('');
     setMessage('');
     try {
+      let imageUrl = bannerRef.current?.removed() ? '' : rules.loginBanner.imageUrl;
+      const jpeg = await bannerRef.current?.framedJpeg();
+      if (jpeg) {
+        if (!storage) throw new Error('ยังไม่ได้ตั้งค่า Firebase Storage');
+        const file = ref(storage, LOGIN_BANNER_STORAGE_PATH);
+        try {
+          await deleteObject(file);
+        } catch (cause) {
+          const code = cause && typeof cause === 'object' && 'code' in cause ? String((cause as { code: string }).code) : '';
+          if (code === 'storage/unauthorized') throw new Error('บัญชีนี้บันทึกรูปแบนเนอร์ไม่ได้');
+        }
+        await uploadBytes(file, jpeg, { contentType: 'image/jpeg' });
+        imageUrl = await getDownloadURL(file);
+      }
       const stored = parseBusinessRules({
         ...rules,
         commissionRate: rules.commissionRate,
+        loginBanner: { imageUrl },
       });
+      if (imageUrl && !stored.loginBanner.imageUrl) throw new Error('ลิงก์แบนเนอร์ไม่ถูกต้อง');
       await setDoc(doc(db, collectionNames.appConfig, BUSINESS_RULES_DOC_ID), stored);
       setRules(stored);
       setMessage('บันทึกค่าตั้งค่าแล้ว แอปมือถือจะใช้ค่านี้ทันที');
@@ -121,41 +115,9 @@ export function SettingsPage() {
       {error ? <p className="rounded-xl bg-red-50 p-3 text-sm text-red-800">{error}</p> : null}
       {message ? <p className="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-900">{message}</p> : null}
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <div className="space-y-3 rounded-2xl bg-white p-4 shadow-sm">
-          <h2 className="font-bold">พิกัด Hub</h2>
-          <label className="block text-sm font-semibold">
-            ละติจูด
-            <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.hub.lat} onChange={(event) => patch({ hub: { ...rules.hub, lat: numberField(event.target.value, rules.hub.lat) } })} />
-          </label>
-          <label className="block text-sm font-semibold">
-            ลองจิจูด
-            <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.hub.lng} onChange={(event) => patch({ hub: { ...rules.hub, lng: numberField(event.target.value, rules.hub.lng) } })} />
-          </label>
-          <label className="block text-sm font-semibold">
-            ชื่อจุด
-            <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.hub.label} onChange={(event) => patch({ hub: { ...rules.hub, label: event.target.value } })} />
-          </label>
-          <label className="block text-sm font-semibold">
-            วางพิกัดจาก Google Maps
-            <textarea className="mt-1 w-full rounded-xl border px-3 py-2" rows={2} value={paste} onChange={(event) => setPaste(event.target.value)} placeholder="7.0086, 100.4747" />
-          </label>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={applyPaste} className="rounded-xl bg-stone-800 px-3 py-2 text-sm font-semibold text-white">ใช้พิกัดที่วาง</button>
-            <button type="button" onClick={useCurrent} className="rounded-xl border border-stone-300 px-3 py-2 text-sm font-semibold">ดึงพิกัดปัจจุบัน</button>
-          </div>
-          <label className="block text-sm font-semibold">
-            รัศมีให้บริการ (กม.)
-            <input className="mt-1 w-full rounded-xl border px-3 py-2" value={rules.serviceRadiusKm} onChange={(event) => patch({ serviceRadiusKm: numberField(event.target.value, rules.serviceRadiusKm) })} />
-          </label>
-        </div>
-        <HubMap
-          lat={rules.hub.lat}
-          lng={rules.hub.lng}
-          radiusKm={rules.serviceRadiusKm}
-          onPick={(lat, lng) => patch({ hub: { ...rules.hub, lat, lng } })}
-        />
-      </div>
+      <LoginBannerField imageUrl={rules.loginBanner.imageUrl} disabled={!pricing || busy} handle={bannerRef} />
+
+      <BranchDesk />
 
       <div className="grid gap-3 rounded-2xl bg-white p-4 shadow-sm sm:grid-cols-2">
         <NumberInput label="ค่าคอม (%)" value={Math.round(rules.commissionRate * 1000) / 10} onChange={(value) => patch({ commissionRate: value / 100 })} />

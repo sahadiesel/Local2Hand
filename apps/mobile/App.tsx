@@ -8,6 +8,7 @@ import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { AuthProvider, useAuth } from './src/auth/AuthContext';
 import { LoginScreen } from './src/screens/LoginScreen';
+import { MembershipGate } from './src/screens/MembershipGate';
 import { FeedScreen } from './src/screens/FeedScreen';
 import { ProductDetailScreen } from './src/screens/ProductDetailScreen';
 import { OrderQuoteScreen } from './src/screens/OrderQuoteScreen';
@@ -22,6 +23,7 @@ import { DriverTripsScreen } from './src/screens/DriverTripsScreen';
 import { DriverStopDetailScreen } from './src/screens/DriverStopDetailScreen';
 import type { DriverStackParamList, FeedStackParamList, OrdersStackParamList, ProfileStackParamList } from './src/navigation/types';
 import { colors } from './src/theme';
+import { memberAccess } from '@local2hand/shared';
 
 const Tab = createBottomTabNavigator();
 const FeedStack = createNativeStackNavigator<FeedStackParamList>();
@@ -83,9 +85,9 @@ function ProfileNavigator() {
 }
 
 function Home() {
-  const { ready, user, profile } = useAuth();
+  const { ready, registrationHold, user, profile } = useAuth();
   const showDriver = Boolean(profile?.roles.includes('driver') || profile?.roles.includes('admin'));
-  if (!ready) {
+  if (!ready || registrationHold) {
     return (
       <View style={styles.splash}>
         <ActivityIndicator color={colors.green} size="large" />
@@ -93,6 +95,7 @@ function Home() {
     );
   }
   if (!user) return <LoginScreen />;
+  if (memberAccess(profile) !== 'app') return <MembershipGate />;
   return (
     <NavigationContainer theme={navTheme}>
       <Tab.Navigator

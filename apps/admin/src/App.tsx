@@ -3,7 +3,6 @@ import { useAdminAuth } from './auth';
 import { HqBranchProvider } from './hqBranch';
 import { seesHeadquartersMenus } from './lib/access';
 import { isHeadquartersPage, Shell, type AdminPage } from './components/Shell';
-import { BranchesPage } from './pages/BranchesPage';
 import { ClaimsPage } from './pages/ClaimsPage';
 import { FinancePage } from './pages/FinancePage';
 import { ProfitAndLossPage } from './pages/ProfitAndLossPage';
@@ -34,7 +33,6 @@ export function App() {
     <Shell page={shown} onPage={setPage}>
       {shown === 'dashboard' ? <DashboardPage /> : null}
       {shown === 'settings' ? <SettingsPage /> : null}
-      {shown === 'branches' ? <BranchesPage /> : null}
       {shown === 'users' ? <UsersPage /> : null}
       {shown === 'products' ? <ProductsPage /> : null}
       {shown === 'orders' ? <OrdersPage /> : null}

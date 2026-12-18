@@ -17,6 +17,8 @@ export interface Branch {
   id: string;
   name: string;
   province: string;
+  /** Four digits for a normal branch. Null on the single headquarters. */
+  branchNo: string | null;
   isHeadquarters: boolean;
   isActive: boolean;
   hubLocation: BranchHub;
@@ -76,7 +78,7 @@ export function normalizeBranchDraft(input: unknown): { ok: true; value: BranchD
   const data = asRecord(input);
   if (!data) return { ok: false, message: 'ข้อมูลสาขาไม่ครบ' };
   const id = typeof data.id === 'string' ? data.id.trim() : '';
-  if (!BRANCH_SLUG.test(id)) return { ok: false, message: 'รหัสสาขาต้องเป็นภาษาอังกฤษตัวพิมพ์เล็ก เช่น hatyai' };
+  if (id && !BRANCH_SLUG.test(id)) return { ok: false, message: 'รหัสสาขาต้องเป็นภาษาอังกฤษตัวพิมพ์เล็ก เช่น hatyai' };
   const name = text(data.name, 80);
   const province = text(data.province, 80);
   if (!name || !province) return { ok: false, message: 'ใส่ชื่อสาขาและจังหวัด' };
@@ -153,9 +155,106 @@ export function hatyaiBranchFromRules(rules: BusinessRules, now: string): Branch
     },
     serviceRadiusKm: rules.serviceRadiusKm > 0 ? rules.serviceRadiusKm : DEFAULT_BRANCH_RADIUS_KM,
     contactPhone: phone || null,
+    branchNo: null,
     createdAt: now,
     updatedAt: now,
   };
+}
+
+export const BRANCH_NO_PATTERN = /^\d{4}$/;
+
+export function readBranchNo(value: unknown): string | null {
+  if (typeof value !== 'string' || !BRANCH_NO_PATTERN.test(value)) return null;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) return null;
+  return value;
+}
+
+export function formatBranchNo(sequence: number): string | null {
+  if (!Number.isInteger(sequence) || sequence < 1 || sequence > 9999) return null;
+  return String(sequence).padStart(4, '0');
+}
+
+/** Document id for an automatically numbered branch. Keeps the existing slug rule. */
+export function numberedBranchId(branchNo: string): string {
+  return `b${branchNo}`;
+}
+
+export interface BranchNumberRow {
+  id: string;
+  branchNo: string | null;
+}
+
+export function highestBranchSequence(rows: readonly BranchNumberRow[]): number {
+  let max = 0;
+  for (const row of rows) {
+    const stored = readBranchNo(row.branchNo);
+    if (stored) max = Math.max(max, Number(stored));
+    const fromId = /^b(\d{4})$/.exec(row.id);
+    const embedded = fromId ? readBranchNo(fromId[1]) : null;
+    if (embedded) max = Math.max(max, Number(embedded));
+  }
+  return max;
+}
+
+function takeNextBranchNo(used: readonly BranchNumberRow[]): { ok: true; branchNo: string; id: string } | { ok: false; message: string } {
+  const branchNo = formatBranchNo(highestBranchSequence(used) + 1);
+  if (!branchNo) return { ok: false, message: 'รหัสสาขาเต็มแล้ว' };
+  return { ok: true, branchNo, id: numberedBranchId(branchNo) };
+}
+
+/**
+ * Headquarters keeps a slug and no running number.
+ * A normal branch receives the next unused four-digit number.
+ * A new normal branch's document id is `b` plus that number.
+ */
+export function assignBranchIdentity(
+  existing: readonly { id: string; isHeadquarters: boolean; branchNo: string | null }[],
+  draft: BranchDraft,
+): { ok: true; id: string; branchNo: string | null; demoteNumbers: { id: string; branchNo: string }[] } | { ok: false; message: string } {
+  const known = draft.id ? existing.find((row) => row.id === draft.id) : undefined;
+  const provisionalId = known?.id ?? (draft.id || 'pending-branch');
+  const plan = planBranchUpsert(existing, { ...draft, id: provisionalId });
+  if (!plan.ok) return plan;
+
+  let used: BranchNumberRow[] = existing.map((row) => ({ id: row.id, branchNo: row.branchNo }));
+  let id = provisionalId;
+  let branchNo: string | null = null;
+
+  if (draft.isHeadquarters) {
+    if (!BRANCH_SLUG.test(draft.id)) {
+      return { ok: false, message: 'รหัสสำนักงานใหญ่ต้องเป็นภาษาอังกฤษตัวพิมพ์เล็ก เช่น hatyai' };
+    }
+    id = draft.id;
+    branchNo = null;
+  } else if (known) {
+    id = known.id;
+    branchNo = readBranchNo(known.branchNo) ?? readBranchNo(/^b(\d{4})$/.exec(known.id)?.[1]);
+    if (!branchNo) {
+      const next = takeNextBranchNo(used);
+      if (!next.ok) return next;
+      branchNo = next.branchNo;
+      used = [...used, { id, branchNo }];
+    }
+  } else {
+    const next = takeNextBranchNo(used);
+    if (!next.ok) return next;
+    id = next.id;
+    branchNo = next.branchNo;
+    used = [...used, { id, branchNo }];
+  }
+
+  const demoteNumbers: { id: string; branchNo: string }[] = [];
+  for (const demoteId of plan.demoteIds) {
+    const row = existing.find((item) => item.id === demoteId);
+    if (!row || readBranchNo(row.branchNo)) continue;
+    const next = takeNextBranchNo(used);
+    if (!next.ok) return next;
+    demoteNumbers.push({ id: demoteId, branchNo: next.branchNo });
+    used = [...used, { id: demoteId, branchNo: next.branchNo }];
+  }
+
+  return { ok: true, id, branchNo, demoteNumbers };
 }
 
 /** Returns the id to write, or null when the document already has a branch. */
@@ -184,6 +283,19 @@ export function applyBranchAssignment(input: {
   };
 }
 
+/** Shown when `branches/hatyai` has not been saved yet, so the selector is not empty. */
+export function fallbackHeadquartersLocator(rules: BusinessRules): BranchLocator {
+  const home = hatyaiBranchFromRules(rules, '1970-01-01T00:00:00.000Z');
+  return {
+    id: home.id,
+    name: rules.hub.label.trim() || home.name,
+    isActive: true,
+    isHeadquarters: true,
+    hubLocation: { lat: home.hubLocation.lat, lng: home.hubLocation.lng },
+    serviceRadiusKm: home.serviceRadiusKm,
+  };
+}
+
 /** Active-branch row used to match a pin. The document id is `id`. */
 export interface BranchLocator {
   id: string;
@@ -194,7 +306,7 @@ export interface BranchLocator {
   serviceRadiusKm: number;
 }
 
-export const OUTSIDE_BRANCH_SERVICE_MESSAGE = 'พื้นที่นี้ยังไม่เปิดให้บริการ';
+export const OUTSIDE_BRANCH_SERVICE_MESSAGE = 'คุณอยู่นอกพื้นที่การให้บริการ';
 
 export function crossBranchOrderMessage(branchName: string): string {
   return `สินค้านี้อยู่ในสาขา ${branchName} ไม่สามารถจัดส่งข้ามสาขาได้`;
@@ -242,6 +354,25 @@ export function resolveBranchForLocation(
     }
   }
   return best?.branch ?? null;
+}
+
+/** Closest active hub, including a pin that sits outside every radius. */
+export function nearestBranchHub(
+  lat: number,
+  lng: number,
+  branches: readonly BranchLocator[],
+): { branch: BranchLocator; km: number; inside: boolean } | null {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  let best: { branch: BranchLocator; km: number } | null = null;
+  for (const branch of branches) {
+    if (!branch.isActive || branch.serviceRadiusKm <= 0) continue;
+    const km = haversineKm({ lat, lng }, branch.hubLocation);
+    if (!best || km < best.km - 1e-9 || (Math.abs(km - best.km) <= 1e-9 && preferBranch(branch, best.branch))) {
+      best = { branch, km };
+    }
+  }
+  if (!best) return null;
+  return { branch: best.branch, km: best.km, inside: best.km <= best.branch.serviceRadiusKm };
 }
 
 function preferBranch(candidate: BranchLocator, current: BranchLocator): boolean {

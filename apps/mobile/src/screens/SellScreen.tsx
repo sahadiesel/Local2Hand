@@ -30,7 +30,7 @@ import { colors, space } from '../theme';
 
 export function SellScreen() {
   const rules = useBusinessRules();
-  const branches = useActiveBranches();
+  const { branches, ready: branchesReady } = useActiveBranches();
   const { user, profile, privateProfile } = useAuth();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -51,8 +51,7 @@ export function SellScreen() {
 
   const savedPin = privateProfile?.location;
   const pin = isGeoPoint(savedPin) ? savedPin : null;
-  const branchesReady = branches.length > 0;
-  const branch = pin && branchesReady ? resolveBranchForLocation(pin.lat, pin.lng, branches) : null;
+  const branch = pin && branches.length > 0 ? resolveBranchForLocation(pin.lat, pin.lng, branches) : null;
   const textWarning = [title, description].map(inspectText).find((item) => !item.allowed);
 
   async function addPhotos(fromCamera: boolean) {
@@ -87,7 +86,11 @@ export function SellScreen() {
       return;
     }
     if (!branchesReady) {
-      Alert.alert('กำลังตรวจสอบพื้นที่', 'รอรายชื่อสาขาสักครู่แล้วลองอีกครั้ง');
+      Alert.alert('กำลังโหลดสาขา', 'รายชื่อสาขายังมาไม่ถึง');
+      return;
+    }
+    if (branches.length === 0) {
+      Alert.alert('ยังไม่มีสาขา', 'ยังไม่มีสาขาที่เปิดให้บริการ');
       return;
     }
     if (!pin || !branch) {
@@ -176,7 +179,7 @@ export function SellScreen() {
       ) : null}
       {branch ? <Notice tone="ok" text={`สินค้านี้จะอยู่ในสาขา${branch.name}`} /> : null}
       {!pin ? <Notice tone="warn" text="ตั้งพิกัดรับของในโปรไฟล์ส่วนตัวก่อน" /> : null}
-      {pin && branchesReady && !branch ? <Notice tone="warn" text={OUTSIDE_BRANCH_SERVICE_MESSAGE} /> : null}
+      {pin && branches.length > 0 && !branch ? <Notice tone="warn" text={OUTSIDE_BRANCH_SERVICE_MESSAGE} /> : null}
       <Text style={styles.heading}>รูปสินค้า 2–5 รูป</Text>
       <Text style={styles.hint}>แต่ละรูปไม่เกิน 500 KB ระบบจะย่อความกว้างไม่เกิน 1,280 พิกเซลให้อัตโนมัติ</Text>
       <View style={styles.row}>

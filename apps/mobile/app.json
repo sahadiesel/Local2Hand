@@ -3,13 +3,13 @@
     "name": "Local2Hand",
     "slug": "local2hand",
     "scheme": "local2hand",
-    "version": "0.2.1",
+    "version": "0.2.13",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "icon": "./assets/icon.png",
     "android": {
       "package": "com.local2hand.app",
-      "versionCode": 2,
+      "versionCode": 14,
       "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -39,9 +39,12 @@
           "photosPermission": "Local2Hand ใช้คลังภาพเพื่อแนบสลิปและบันทึกรูป QR",
           "savePhotosPermission": "Local2Hand บันทึกรูป QR รับเงินลงคลังภาพ",
           "isAccessMediaLocationEnabled": false,
-          "granularPermissions": ["photo"]
+          "granularPermissions": [
+            "photo"
+          ]
         }
-      ]
+      ],
+      "@react-native-google-signin/google-signin"
     ]
   }
 }
